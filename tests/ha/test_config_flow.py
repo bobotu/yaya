@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+import json
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -8,12 +11,12 @@ pytest.importorskip("homeassistant")
 pytest.importorskip("pytest_homeassistant_custom_component")
 
 from homeassistant import data_entry_flow
-from homeassistant.const import CONF_HOST, CONF_PORT, UnitOfTime
+from homeassistant.const import ATTR_ENTITY_ID, CONF_HOST, CONF_PORT, UnitOfTime
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import selector
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.yeelight_pro.config_flow import CannotConnect, GatewayOptions
 from custom_components.yeelight_pro.const import (
     CONF_DEFAULT_LIGHT_TRANSITION,
     CONF_IMPORT_ROOM_IDS,
@@ -27,31 +30,23 @@ from custom_components.yeelight_pro.const import (
     SWITCH_MODE_RELAY,
     SWITCH_MODE_WIRELESS,
 )
-from custom_components.yeelight_pro.coordinator import YeelightProCoordinator
+from tests._in_memory_gateway import FixtureGateway
 
 pytestmark = pytest.mark.usefixtures("enable_custom_integrations")
 
 
-async def test_config_flow_creates_entry(hass: HomeAssistant) -> None:
-    with patch(
-        "custom_components.yeelight_pro.config_flow._async_validate_gateway",
-        AsyncMock(
-            return_value=GatewayOptions(
-                room_options=[{"value": "room-1", "label": "Kitchen"}],
-                switch_options=[
-                    {"value": "switch-1", "label": "Wireless switch"},
-                    {"value": "double-switch-1", "label": "Double relay"},
-                ],
-            )
-        ),
-    ) as validate:
+def _load_fixture() -> dict[str, Any]:
+    return json.loads((Path(__file__).parents[1] / "unit" / "fixtures" / "topology-direct.json").read_text())
+
+
+async def test_config_flow_discovers_gateway_and_creates_entry(hass: HomeAssistant) -> None:
+    gateway = FixtureGateway(_load_fixture())
+
+    with patch("asyncio.open_connection", side_effect=gateway.open_connection):
         result = await hass.config_entries.flow.async_init(
             DOMAIN,
             context={"source": "user"},
-            data={
-                CONF_HOST: "192.0.2.10",
-                CONF_PORT: 65443,
-            },
+            data={CONF_HOST: "192.0.2.10", CONF_PORT: 65443},
         )
 
         assert result["type"] is data_entry_flow.FlowResultType.FORM
@@ -66,42 +61,33 @@ async def test_config_flow_creates_entry(hass: HomeAssistant) -> None:
                 CONF_WIRELESS_SWITCH_NODE_IDS: ["switch-1"],
             },
         )
+        await hass.async_block_till_done()
 
-    assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY
-    assert result["title"] == "192.0.2.10"
-    assert result["data"] == {CONF_HOST: "192.0.2.10", CONF_PORT: 65443}
-    assert result["options"] == {
-        CONF_DEFAULT_LIGHT_TRANSITION: DEFAULT_LIGHT_TRANSITION,
-        CONF_LIGHT_BATCH_DELAY_STEP_MS: DEFAULT_LIGHT_BATCH_DELAY_STEP_MS,
-        CONF_IMPORT_ROOM_IDS: ["room-1"],
-        CONF_SWITCH_MODES: {
-            "switch-1": SWITCH_MODE_WIRELESS,
-            "double-switch-1": SWITCH_MODE_RELAY,
-        },
-    }
-    validate.assert_awaited_once_with("192.0.2.10", 65443)
+        assert ("192.0.2.10", 65443) in gateway.connected_endpoints
+        assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY
+        assert result["title"] == "192.0.2.10"
+        assert result["data"] == {CONF_HOST: "192.0.2.10", CONF_PORT: 65443}
+        assert result["options"] == {
+            CONF_DEFAULT_LIGHT_TRANSITION: DEFAULT_LIGHT_TRANSITION,
+            CONF_LIGHT_BATCH_DELAY_STEP_MS: DEFAULT_LIGHT_BATCH_DELAY_STEP_MS,
+            CONF_IMPORT_ROOM_IDS: ["room-1"],
+            CONF_SWITCH_MODES: {
+                "switch-1": SWITCH_MODE_WIRELESS,
+                "double-switch-1": SWITCH_MODE_RELAY,
+            },
+        }
+        await hass.config_entries.async_unload(result["result"].entry_id)
+        await hass.async_block_till_done()
 
 
 async def test_config_flow_import_filter_defaults_to_all_rooms(hass: HomeAssistant) -> None:
-    with patch(
-        "custom_components.yeelight_pro.config_flow._async_validate_gateway",
-        AsyncMock(
-            return_value=GatewayOptions(
-                room_options=[
-                    {"value": "room-1", "label": "Kitchen"},
-                    {"value": "room-2", "label": "Bedroom"},
-                ],
-                switch_options=[{"value": "switch-1", "label": "Wireless switch"}],
-            )
-        ),
-    ):
+    gateway = FixtureGateway(_load_fixture())
+
+    with patch("asyncio.open_connection", side_effect=gateway.open_connection):
         result = await hass.config_entries.flow.async_init(
             DOMAIN,
             context={"source": "user"},
-            data={
-                CONF_HOST: "192.0.2.10",
-                CONF_PORT: 65443,
-            },
+            data={CONF_HOST: "192.0.2.10", CONF_PORT: 65443},
         )
 
     schema = result["data_schema"].schema
@@ -109,7 +95,7 @@ async def test_config_flow_import_filter_defaults_to_all_rooms(hass: HomeAssista
     wireless_marker = next(marker for marker in schema if marker.schema == CONF_WIRELESS_SWITCH_NODE_IDS)
     transition_marker = next(marker for marker in schema if marker.schema == CONF_DEFAULT_LIGHT_TRANSITION)
     delay_step_marker = next(marker for marker in schema if marker.schema == CONF_LIGHT_BATCH_DELAY_STEP_MS)
-    assert import_room_marker.default() == ["room-1", "room-2"]
+    assert sorted(import_room_marker.default()) == ["room-1", "room-2"]
     assert wireless_marker.default() == []
     assert transition_marker.default() == DEFAULT_LIGHT_TRANSITION
     assert delay_step_marker.default() == DEFAULT_LIGHT_BATCH_DELAY_STEP_MS
@@ -134,24 +120,22 @@ async def test_config_flow_import_filter_defaults_to_all_rooms(hass: HomeAssista
 
 
 async def test_config_flow_reports_connection_failure(hass: HomeAssistant) -> None:
-    with patch(
-        "custom_components.yeelight_pro.config_flow._async_validate_gateway",
-        AsyncMock(side_effect=CannotConnect),
-    ):
+    async def failing_connect(host: str, port: int, **kwargs: Any) -> Any:
+        raise OSError("connection refused")
+
+    with patch("asyncio.open_connection", side_effect=failing_connect):
         result = await hass.config_entries.flow.async_init(
             DOMAIN,
             context={"source": "user"},
-            data={
-                CONF_HOST: "192.0.2.11",
-                CONF_PORT: 65443,
-            },
+            data={CONF_HOST: "192.0.2.11", CONF_PORT: 65443},
         )
 
     assert result["type"] is data_entry_flow.FlowResultType.FORM
     assert result["errors"] == {"base": "cannot_connect"}
 
 
-async def test_options_flow_updates_switch_modes(hass: HomeAssistant) -> None:
+async def test_options_flow_updates_switch_modes_and_preserves_curtain_reversal(hass: HomeAssistant) -> None:
+    gateway = FixtureGateway(_load_fixture())
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={CONF_HOST: "192.0.2.10", CONF_PORT: 65443},
@@ -166,21 +150,7 @@ async def test_options_flow_updates_switch_modes(hass: HomeAssistant) -> None:
     )
     entry.add_to_hass(hass)
 
-    with patch(
-        "custom_components.yeelight_pro.config_flow._async_gateway_options",
-        AsyncMock(
-            return_value=GatewayOptions(
-                room_options=[
-                    {"value": "room-1", "label": "Kitchen"},
-                    {"value": "room-2", "label": "Bedroom"},
-                ],
-                switch_options=[
-                    {"value": "switch-1", "label": "Wireless switch"},
-                    {"value": "double-switch-1", "label": "Double relay"},
-                ],
-            )
-        ),
-    ):
+    with patch("asyncio.open_connection", side_effect=gateway.open_connection):
         result = await hass.config_entries.options.async_init(entry.entry_id)
 
         schema = result["data_schema"].schema
@@ -216,7 +186,16 @@ async def test_options_flow_updates_switch_modes(hass: HomeAssistant) -> None:
     }
 
 
-async def test_coordinator_passes_configured_light_batch_delay_step(hass: HomeAssistant) -> None:
+async def test_configured_light_batch_delay_step_applies_to_multi_light_service(hass: HomeAssistant) -> None:
+    fixture = {
+        "nodes": [
+            {"id": "light-1", "nt": 2, "type": 3, "name": "One", "params": {"p": False}},
+            {"id": "light-2", "nt": 2, "type": 3, "name": "Two", "params": {"p": False}},
+        ],
+        "groups": [],
+        "rooms": [],
+    }
+    gateway = FixtureGateway(fixture)
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={CONF_HOST: "192.0.2.10", CONF_PORT: 65443},
@@ -224,7 +203,28 @@ async def test_coordinator_passes_configured_light_batch_delay_step(hass: HomeAs
     )
     entry.add_to_hass(hass)
 
-    with patch("custom_components.yeelight_pro.coordinator.YeelightProGateway") as gateway_class:
-        YeelightProCoordinator(hass, entry)
+    with patch("asyncio.open_connection", side_effect=gateway.open_connection):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
 
-    assert gateway_class.call_args.kwargs["light_batch_delay_step_ms"] == 125
+        try:
+            registry = er.async_get(hass)
+            entries = {
+                item.unique_id: item.entity_id for item in er.async_entries_for_config_entry(registry, entry.entry_id)
+            }
+            light_1 = next(eid for uid, eid in entries.items() if uid.endswith("_light-1_light"))
+            light_2 = next(eid for uid, eid in entries.items() if uid.endswith("_light-2_light"))
+
+            await hass.services.async_call(
+                "light",
+                "turn_on",
+                {ATTR_ENTITY_ID: [light_1, light_2]},
+                blocking=True,
+            )
+            await hass.async_block_till_done()
+
+            assert len(gateway.set_prop_requests) == 1
+            assert [item["delay"] for item in gateway.set_prop_requests[0]["nodes"]] == [125, 0]
+        finally:
+            await hass.config_entries.async_unload(entry.entry_id)
+            await hass.async_block_till_done()

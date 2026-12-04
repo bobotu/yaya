@@ -4,7 +4,7 @@ from datetime import timedelta
 
 from homeassistant.const import Platform
 
-from .gateway.const import DEFAULT_LIGHT_BATCH_DELAY_STEP_MS as DEFAULT_LIGHT_BATCH_DELAY_STEP_MS
+from .protocol.const import DEFAULT_LIGHT_BATCH_DELAY_STEP_MS as DEFAULT_LIGHT_BATCH_DELAY_STEP_MS
 
 DOMAIN = "yeelight_pro"
 

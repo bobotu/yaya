@@ -9,9 +9,7 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import YeelightProCoordinator
-from .entity import YeelightProEntity, async_set_node_props
-from .gateway import is_dream_curtain
-from .gateway.topology import DeviceType
+from .entity import YeelightProEntity, async_set_props
 from .helpers import (
     bool_param,
     device_type,
@@ -23,6 +21,7 @@ from .helpers import (
     relay_prop_name,
 )
 from .platform import async_add_dynamic_entities
+from .protocol import DeviceType, is_dream_curtain
 
 PARALLEL_UPDATES = 1
 
@@ -47,11 +46,10 @@ def _switch_entities_for_node(coordinator: YeelightProCoordinator, node: Any) ->
     entities: list[YeelightProEntity] = [
         YeelightProRelaySwitch(coordinator, node, channel)
         for channel in relay_channel_numbers(node)
-        if (is_multi_switch_node(node) or is_double_switch_node(node))
-        and coordinator.exposes_relay_switches_for_node(node)
+        if (is_multi_switch_node(node) or is_double_switch_node(node)) and coordinator.uses_relay_switches(node)
     ]
     if is_dream_curtain(node):
-        entities.append(YeelightProDreamCurtainSlatDirectionSwitch(coordinator, node))
+        entities.append(YeelightProSlatDirectionSwitch(coordinator, node))
     if "0-blp" in node.params:
         entities.append(YeelightProPropertySwitch(coordinator, node, "0-blp", "backlight"))
     if device_type(node) in {DeviceType.AIR_CONDITION, DeviceType.AIR_CONDITION_VRF}:
@@ -105,8 +103,8 @@ class YeelightProRelaySwitch(YeelightProEntity, SwitchEntity):
         await self._async_set_channel(False)
 
     async def _async_set_channel(self, is_on: bool) -> None:
-        node = self.require_current_node()
-        await async_set_node_props(self.coordinator, node, {relay_prop_name(node, self._channel): is_on})
+        node = self.require_node()
+        await async_set_props(self.coordinator, node, {relay_prop_name(node, self._channel): is_on})
 
 
 class YeelightProPropertySwitch(YeelightProEntity, SwitchEntity):
@@ -137,11 +135,11 @@ class YeelightProPropertySwitch(YeelightProEntity, SwitchEntity):
         await self._async_set_value(False)
 
     async def _async_set_value(self, value: bool) -> None:
-        node = self.require_current_node()
-        await async_set_node_props(self.coordinator, node, {self._prop: value})
+        node = self.require_node()
+        await async_set_props(self.coordinator, node, {self._prop: value})
 
 
-class YeelightProDreamCurtainSlatDirectionSwitch(YeelightProEntity, SwitchEntity):
+class YeelightProSlatDirectionSwitch(YeelightProEntity, SwitchEntity):
     _attr_entity_category = EntityCategory.CONFIG
     _attr_icon = "mdi:swap-horizontal"
     _attr_translation_key = "reverse_slat_direction"
@@ -154,7 +152,7 @@ class YeelightProDreamCurtainSlatDirectionSwitch(YeelightProEntity, SwitchEntity
         node = self.node
         if node is None:
             return None
-        return self.coordinator.dream_curtain_slats_reversed(node.id)
+        return self.coordinator.is_slat_reversed(node.id)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         self._async_set_reversed(True)
@@ -163,5 +161,5 @@ class YeelightProDreamCurtainSlatDirectionSwitch(YeelightProEntity, SwitchEntity
         self._async_set_reversed(False)
 
     def _async_set_reversed(self, reversed_: bool) -> None:
-        node = self.require_current_node()
-        self.coordinator.async_set_dream_curtain_slats_reversed(node.id, reversed_)
+        node = self.require_node()
+        self.coordinator.async_set_slat_reversed(node.id, reversed_)

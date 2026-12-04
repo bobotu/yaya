@@ -9,10 +9,10 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import YeelightProCoordinator
-from .entity import YeelightProEntity, async_set_node_props
-from .gateway.topology import DeviceType
+from .entity import YeelightProEntity, async_set_props
 from .helpers import device_type
 from .platform import async_add_dynamic_entities
+from .protocol import DeviceType
 
 PARALLEL_UPDATES = 1
 
@@ -63,5 +63,5 @@ class YeelightProBathModeSelect(YeelightProEntity, SelectEntity):
         return BATH_MODE_VALUES.get(value)
 
     async def async_select_option(self, option: str) -> None:
-        node = self.require_current_node()
-        await async_set_node_props(self.coordinator, node, {"bhm": BATH_MODE_OPTIONS[option]})
+        node = self.require_node()
+        await async_set_props(self.coordinator, node, {"bhm": BATH_MODE_OPTIONS[option]})

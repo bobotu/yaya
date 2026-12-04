@@ -11,12 +11,16 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import YeelightProCoordinator
-from .entity import YeelightProEntity, async_call_gateway, async_set_node_props
-from .gateway import is_dream_curtain
-from .gateway.devices import DreamCurtainDevice, angle_to_slat_position, curtain_tilt_position_known
-from .gateway.topology import DeviceType
-from .helpers import device_type, indexed_props, int_param, node_unique_id, orient_dream_curtain_slat_position
+from .entity import YeelightProEntity, async_call_gateway, async_set_props
+from .helpers import apply_slat_direction, device_type, indexed_props, int_param, node_unique_id
 from .platform import async_add_dynamic_entities
+from .protocol import (
+    DeviceType,
+    angle_to_slat_position,
+    has_slat_position,
+    is_dream_curtain,
+    slat_position_to_angle,
+)
 
 PARALLEL_UPDATES = 1
 
@@ -75,7 +79,7 @@ async def async_setup_entry(
 def _number_entities_for_node(coordinator: YeelightProCoordinator, node: Any) -> list[YeelightProEntity]:
     entities: list[YeelightProEntity] = []
     if is_dream_curtain(node):
-        entities.append(YeelightProDreamCurtainSlatNumber(coordinator, node))
+        entities.append(YeelightProSlatNumber(coordinator, node))
     item = device_type(node)
     if item in {DeviceType.AIR_CONDITION, DeviceType.AIR_CONDITION_VRF}:
         for key in indexed_props(node, "acdfltr"):
@@ -128,11 +132,11 @@ class YeelightProPropertyNumber(YeelightProEntity, NumberEntity):
         return self.entity_description.value_fn(node)
 
     async def async_set_native_value(self, value: float) -> None:
-        node = self.require_current_node()
-        await async_set_node_props(self.coordinator, node, {self.entity_description.key: round(value)})
+        node = self.require_node()
+        await async_set_props(self.coordinator, node, {self.entity_description.key: round(value)})
 
 
-class YeelightProDreamCurtainSlatNumber(YeelightProEntity, NumberEntity):
+class YeelightProSlatNumber(YeelightProEntity, NumberEntity):
     entity_description = DREAM_CURTAIN_SLAT_DESCRIPTION
 
     def __init__(self, coordinator: YeelightProCoordinator, node: Any) -> None:
@@ -147,20 +151,25 @@ class YeelightProDreamCurtainSlatNumber(YeelightProEntity, NumberEntity):
         if value is None:
             return None
         return float(
-            orient_dream_curtain_slat_position(
+            apply_slat_direction(
                 round(value),
-                reversed_=self.coordinator.dream_curtain_slats_reversed(node.id),
+                reversed_=self.coordinator.is_slat_reversed(node.id),
             )
         )
 
     async def async_set_native_value(self, value: float) -> None:
-        node = self.require_current_node()
-        position = orient_dream_curtain_slat_position(
+        node = self.require_node()
+        position = apply_slat_direction(
             round(value),
-            reversed_=self.coordinator.dream_curtain_slats_reversed(node.id),
+            reversed_=self.coordinator.is_slat_reversed(node.id),
         )
-        device = DreamCurtainDevice(node, self.coordinator.gateway)
-        await async_call_gateway(device.set_slat_position(position))
+        if not 0 <= position <= 100:
+            await async_call_gateway(_raise_invalid(f"slat position must be between 0 and 100, got {position}"))
+        await async_set_props(self.coordinator, node, {"tra": slat_position_to_angle(position)})
+
+
+async def _raise_invalid(message: str) -> None:
+    raise ValueError(message)
 
 
 def _number_param(node: Any, key: str) -> float | None:
@@ -169,7 +178,7 @@ def _number_param(node: Any, key: str) -> float | None:
 
 
 def _dream_curtain_slat_position(node: Any) -> float | None:
-    if not curtain_tilt_position_known(node):
+    if not has_slat_position(node):
         return None
     angle = int_param(node, "cra")
     return None if angle is None else float(angle_to_slat_position(angle))

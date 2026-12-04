@@ -18,9 +18,17 @@ from .const import (
     SWITCH_MODE_RELAY,
     SWITCH_MODE_WIRELESS,
 )
-from .gateway import GatewayEvent, TopologyNode, is_dream_curtain, is_knob_capable
-from .gateway.const import KNOB_EVENT_VALUES, PANEL_EVENT_VALUES, SWITCH_MORE_KEYS
-from .gateway.topology import DeviceType, NodeType
+from .protocol import (
+    KNOB_EVENT_VALUES,
+    PANEL_EVENT_VALUES,
+    SWITCH_MORE_KEYS,
+    DeviceType,
+    GatewayEvent,
+    Node,
+    NodeType,
+    has_knob,
+    is_dream_curtain,
+)
 
 
 def node_key(node_id: str | int) -> str:
@@ -35,18 +43,18 @@ def node_identifier(gateway_id: str, node_id: str | int) -> str:
     return f"{gateway_id}:{node_key(node_id)}"
 
 
-def orient_dream_curtain_slat_position(position: int, *, reversed_: bool) -> int:
+def apply_slat_direction(position: int, *, reversed_: bool) -> int:
     return 100 - position if reversed_ else position
 
 
-def device_type(node: TopologyNode) -> DeviceType | None:
+def device_type(node: Node) -> DeviceType | None:
     try:
         return DeviceType(node.type)
     except ValueError:
         return None
 
 
-def light_device_type(node: TopologyNode) -> DeviceType | None:
+def light_device_type(node: Node) -> DeviceType | None:
     item = device_type(node)
     if item in {
         DeviceType.LIGHT_SWITCHABLE,
@@ -59,7 +67,7 @@ def light_device_type(node: TopologyNode) -> DeviceType | None:
     return None
 
 
-def device_model_key(node: TopologyNode) -> str:
+def device_model_key(node: Node) -> str:
     if node.nt == NodeType.MESH_GROUP and light_device_type(node) is not None:
         return "light_group"
     if light_device_type(node) is not None:
@@ -74,7 +82,7 @@ def device_model_key(node: TopologyNode) -> str:
         return "double_relay_switch"
     if item == DeviceType.SWITCH_MORE:
         return "multi_key_relay_switch"
-    if is_knob_capable(node):
+    if has_knob(node):
         return "knob_panel"
     if item == DeviceType.CONTROL_PANEL:
         return "scene_panel"
@@ -96,7 +104,7 @@ def device_model_key(node: TopologyNode) -> str:
 
 
 def should_import_node(
-    node: TopologyNode,
+    node: Node,
     *,
     import_room_ids: Iterable[str | int] = (),
     room_id: str | int | None = None,
@@ -115,28 +123,28 @@ def should_import_node(
     return explicit_room_id is not None and str(explicit_room_id) in selected_room_ids
 
 
-def is_cover_node(node: TopologyNode) -> bool:
+def is_cover_node(node: Node) -> bool:
     item = device_type(node)
     return item in {DeviceType.MOTOR_CURTAIN, DeviceType.DREAM_CURTAIN} or is_dream_curtain(node)
 
 
-def is_multi_switch_node(node: TopologyNode) -> bool:
+def is_multi_switch_node(node: Node) -> bool:
     return device_type(node) == DeviceType.SWITCH_MORE
 
 
-def is_double_switch_node(node: TopologyNode) -> bool:
+def is_double_switch_node(node: Node) -> bool:
     return device_type(node) == DeviceType.SWITCH_DOUBLE
 
 
-def is_switch_mode_configurable_node(node: TopologyNode) -> bool:
+def has_switch_mode(node: Node) -> bool:
     return is_double_switch_node(node) or is_multi_switch_node(node)
 
 
-def switch_mode_for_node(
-    node: TopologyNode,
+def switch_mode(
+    node: Node,
     switch_modes: Mapping[str, str] | None = None,
 ) -> str:
-    if not is_switch_mode_configurable_node(node):
+    if not has_switch_mode(node):
         return SWITCH_MODE_WIRELESS
     if switch_modes is None:
         return SWITCH_MODE_RELAY
@@ -144,21 +152,21 @@ def switch_mode_for_node(
     return SWITCH_MODE_WIRELESS if mode == SWITCH_MODE_WIRELESS else SWITCH_MODE_RELAY
 
 
-def switch_node_is_relay_mode(
-    node: TopologyNode,
+def is_relay_switch(
+    node: Node,
     switch_modes: Mapping[str, str] | None = None,
 ) -> bool:
-    return is_switch_mode_configurable_node(node) and switch_mode_for_node(node, switch_modes) == SWITCH_MODE_RELAY
+    return has_switch_mode(node) and switch_mode(node, switch_modes) == SWITCH_MODE_RELAY
 
 
-def switch_node_is_wireless_mode(
-    node: TopologyNode,
+def is_wireless_switch(
+    node: Node,
     switch_modes: Mapping[str, str] | None = None,
 ) -> bool:
-    return is_switch_mode_configurable_node(node) and switch_mode_for_node(node, switch_modes) == SWITCH_MODE_WIRELESS
+    return has_switch_mode(node) and switch_mode(node, switch_modes) == SWITCH_MODE_WIRELESS
 
 
-def is_programmable_node(node: TopologyNode) -> bool:
+def is_programmable_node(node: Node) -> bool:
     return device_type(node) in {
         DeviceType.SWITCH_DOUBLE,
         DeviceType.SWITCH_MORE,
@@ -168,7 +176,7 @@ def is_programmable_node(node: TopologyNode) -> bool:
     }
 
 
-def button_count(node: TopologyNode) -> int:
+def button_count(node: Node) -> int:
     if node.channel_count is not None and node.channel_count > 0:
         return node.channel_count
     if node.component_type_ids:
@@ -176,12 +184,12 @@ def button_count(node: TopologyNode) -> int:
     keys = [event_key for event_key in relay_channel_numbers(node)]
     if keys:
         return max(keys)
-    if is_knob_capable(node):
+    if has_knob(node):
         return 6
     return 1 if is_programmable_node(node) else 0
 
 
-def relay_channel_numbers(node: TopologyNode) -> tuple[int, ...]:
+def relay_channel_numbers(node: Node) -> tuple[int, ...]:
     if is_double_switch_node(node):
         return (1, 2)
     if not is_multi_switch_node(node):
@@ -193,21 +201,21 @@ def relay_channel_numbers(node: TopologyNode) -> tuple[int, ...]:
     )
 
 
-def relay_prop_name(node: TopologyNode, channel: int) -> str:
+def relay_prop_name(node: Node, channel: int) -> str:
     suffix = "p" if is_double_switch_node(node) else "sp"
     return f"{channel}-{suffix}"
 
 
-def event_types_for_node(node: TopologyNode) -> tuple[str, ...]:
+def event_types_for_node(node: Node) -> tuple[str, ...]:
     if not is_programmable_node(node):
         return ()
     values: list[str] = list(PANEL_EVENT_VALUES)
-    if is_knob_capable(node):
+    if has_knob(node):
         values.extend(KNOB_EVENT_VALUES)
     return tuple(value.replace(".", "_") for value in values)
 
 
-def event_subtypes_for_node(node: TopologyNode, event_type: str) -> tuple[str, ...]:
+def event_subtypes_for_node(node: Node, event_type: str) -> tuple[str, ...]:
     count = button_count(node)
     if count <= 0:
         return ()
@@ -242,16 +250,6 @@ def event_data(event: GatewayEvent, *, device_id: str | None = None) -> dict[str
     return data
 
 
-def first_present_bool(params: dict[str, Any], keys: Iterable[str]) -> bool | None:
-    for key in keys:
-        value = params.get(key)
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, int) and value in (0, 1):
-            return bool(value)
-    return None
-
-
 def int_param(node: Any, key: str) -> int | None:
     if node is None:
         return None
@@ -272,12 +270,6 @@ def bool_param(node: Any, key: str) -> bool | None:
     if isinstance(value, int) and value in (0, 1):
         return bool(value)
     return None
-
-
-def true_bool_param(node: Any, key: str) -> bool:
-    if node is None:
-        return False
-    return node.params.get(key) is True
 
 
 def indexed_props(node: Any, suffix: str) -> tuple[str, ...]:

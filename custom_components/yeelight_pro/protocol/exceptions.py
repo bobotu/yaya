@@ -1,3 +1,6 @@
+from __future__ import annotations
+
+
 class YeelightProError(Exception):
     """Base error for Yeelight Pro client failures."""
 

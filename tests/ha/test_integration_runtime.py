@@ -4,7 +4,6 @@ import asyncio
 import json
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -39,6 +38,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import EntityCategory
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.yeelight_pro.client import ClientState, PendingWrites
 from custom_components.yeelight_pro.const import (
     CONF_IMPORT_ROOM_IDS,
     CONF_REVERSED_DREAM_CURTAIN_NODE_IDS,
@@ -47,16 +47,20 @@ from custom_components.yeelight_pro.const import (
     EVENT_YEELIGHT_PRO,
     SWITCH_MODE_WIRELESS,
 )
-from custom_components.yeelight_pro.entity import YeelightProNodeUnavailableError, YeelightProProtocolActionError
-from custom_components.yeelight_pro.gateway import GatewayEvent, NodeCommand, ProtocolError
+from custom_components.yeelight_pro.entity import NodeUnavailableError, ProtocolActionError
 from custom_components.yeelight_pro.helpers import node_unique_id
 from custom_components.yeelight_pro.light import YeelightProLight
-from custom_components.yeelight_pro.session import (
-    GatewaySessionState,
-    SessionStatusChanged,
-    StateChangeReason,
-    StateStore,
-    VisibleStateChanged,
+from custom_components.yeelight_pro.protocol import (
+    BlinkType,
+    GatewayEvent,
+    GatewaySnapshot,
+    MotorAction,
+    Node,
+    NodeCommand,
+    PropertyChange,
+    ProtocolError,
+    blink_action,
+    motor_adjust_action,
 )
 
 pytestmark = pytest.mark.usefixtures("enable_custom_integrations")
@@ -65,8 +69,9 @@ pytestmark = pytest.mark.usefixtures("enable_custom_integrations")
 class FakeGateway:
     def __init__(self, fixture: dict[str, Any]) -> None:
         self.fixture = fixture
-        self.state = StateStore()
-        self.session_state = "ready"
+        self.snapshot = GatewaySnapshot()
+        self.pending = PendingWrites()
+        self.state = ClientState.DISCONNECTED
         self.last_full_sync_at = None
         self.last_full_sync_source = None
         self.last_disconnect_error = None
@@ -78,13 +83,11 @@ class FakeGateway:
         self.release_set_node_props = asyncio.Event()
         self.max_concurrent_set_node_props = 0
         self._active_set_node_props = 0
-        self.refreshed_node_ids: list[str | int] = []
         self.sync_kwargs: list[dict[str, Any]] = []
-        self._pending_batch_by_node: dict[str, int] = {}
-        self._event_listeners = []
-        self._property_listeners = []
-        self._session_listeners = []
-        self._state_listeners = []
+        self._event_listeners: list[Any] = []
+        self._state_listeners: list[Any] = []
+        self._topology_listeners: list[Any] = []
+        self._nodes_listeners: list[Any] = []
         self._closed = asyncio.Event()
 
     @property
@@ -94,44 +97,25 @@ class FakeGateway:
     async def connect(self) -> None:
         self.connected = True
         self._closed.clear()
-        previous = self.session_state
-        self.session_state = GatewaySessionState.CONNECTING.value
-        self._notify_session(GatewaySessionState.CONNECTING, previous=previous)
+        self.state = ClientState.SYNCING
+        self._notify_state(ClientState.SYNCING)
 
     async def close(self) -> None:
-        previous = self.session_state
         self.connected = False
-        self.state.clear_pending()
-        self._pending_batch_by_node.clear()
-        self.session_state = GatewaySessionState.DISCONNECTED.value
-        self._notify_session(GatewaySessionState.DISCONNECTED, previous=previous)
+        self.pending.clear()
+        self.state = ClientState.CLOSED
         self._closed.set()
 
-    async def wait_closed(self) -> None:
+    async def run_forever(self, **kwargs: Any) -> None:
         await self._closed.wait()
-
-    async def start(self, **kwargs: Any) -> None:
-        await self.connect()
-        await self.sync(**kwargs)
-
-    async def stop(self) -> None:
-        await self.close()
 
     async def sync(self, **kwargs: Any) -> None:
         self.sync_kwargs.append(kwargs)
-        self.state.apply_topology(self.fixture)
+        self.snapshot.apply_topology(self.fixture, replace_existing=True)
         self.last_full_sync_source = "poll"
-        previous = self.session_state
-        self.session_state = GatewaySessionState.READY.value
-        self._notify_session(GatewaySessionState.READY, previous=previous)
-
-    async def readback_node(self, node_id: str | int) -> dict[str, Any]:
-        self.refreshed_node_ids.append(node_id)
-        return {"nodes": []}
-
-    async def send_node_command(self, command: NodeCommand) -> dict[str, Any]:
-        self.commands.append(command)
-        return {"result": "ok"}
+        self.state = ClientState.READY
+        self._notify_state(ClientState.READY)
+        self._notify_topology()
 
     async def set_node_props(
         self,
@@ -142,15 +126,6 @@ class FakeGateway:
         duration: int | None = None,
     ) -> dict[str, Any]:
         self.commands.append(NodeCommand(id=node_id, nt=nt, props=props, duration=duration))
-        batch_id, result = self.state.prepare_batch(
-            {node_id: props},
-            deadline=asyncio.get_running_loop().time() + 10.0,
-        )
-        if batch_id is not None:
-            self._pending_batch_by_node[str(node_id)] = batch_id
-        self._forget_ended(result)
-        if result.visible_changed:
-            self._notify_state({"method": "gateway_write.superseded"})
         self._active_set_node_props += 1
         self.max_concurrent_set_node_props = max(self.max_concurrent_set_node_props, self._active_set_node_props)
         if self._active_set_node_props >= 2:
@@ -161,188 +136,142 @@ class FakeGateway:
             if self.next_set_node_props_error is not None:
                 error = self.next_set_node_props_error
                 self.next_set_node_props_error = None
-                if batch_id is not None:
-                    result = self.state.fail_batch(batch_id)
-                    self._forget_ended(result)
-                    if result.visible_changed:
-                        self._notify_state({"method": "gateway_write.failed"})
                 raise error
-            if batch_id is not None:
-                result = self.state.accept_batch(batch_id)
-                self._forget_ended(result)
-                if result.visible_changed:
-                    self._notify_state({"method": "gateway_write.accepted"})
+            before = self._nodes_by_key()
+            affected = self.pending.record(
+                {node_id: props},
+                self.snapshot.nodes,
+                expires_at=asyncio.get_running_loop().time() + 10.0,
+            )
+            self._emit_changes(before, affected, {"method": "gateway_set.prop"})
             return {"result": "ok"}
         finally:
             self._active_set_node_props -= 1
 
-    def visible_node(self, node_id: str | int) -> Any:
-        return self.state.nodes.get(node_id)
+    async def motor_adjust(
+        self,
+        node_id: str | int,
+        action_type: MotorAction | str,
+        *,
+        nt: int = 2,
+    ) -> dict[str, Any]:
+        self.commands.append(NodeCommand(id=node_id, nt=nt, action=motor_adjust_action(action_type)))
+        if str(action_type) == str(MotorAction.PAUSE):
+            before = self._nodes_by_key()
+            affected = self.pending.clear_props(node_id, ("tp", "tra"))
+            self._emit_changes(before, affected, {"method": "gateway_set.prop"})
+        return {"result": "ok"}
 
-    def visible_nodes(self) -> list[Any]:
-        return list(self.state.nodes.values())
+    async def blink(
+        self,
+        node_id: str | int,
+        *,
+        nt: int = 2,
+        blink_type: BlinkType | str = BlinkType.NOTIFY,
+        repeat: int = 4,
+    ) -> dict[str, Any]:
+        self.commands.append(NodeCommand(id=node_id, nt=nt, action=blink_action(blink_type, repeat=repeat)))
+        return {"result": "ok"}
 
-    def room_records(self) -> tuple[Any, ...]:
-        return tuple(self.state.rooms.values())
+    def node(self, node_id: str | int) -> Node | None:
+        raw = self.snapshot.node(node_id)
+        return None if raw is None else self.pending.apply(raw)
 
-    def room_id_for_node(self, node: Any) -> Any:
-        return self.state.room_id_for_node(node)
+    def nodes(self) -> list[Node]:
+        return [self.pending.apply(raw) for raw in self.snapshot.nodes.values()]
+
+    def rooms(self) -> tuple[Any, ...]:
+        return tuple(self.snapshot.rooms.values())
+
+    def room_id_for_node(self, node: Node) -> Any:
+        return self.snapshot.room_id_for_node(node)
 
     def room_name(self, room_id: Any) -> str | None:
-        return self.state.room_name(room_id)
+        return self.snapshot.room_name(room_id)
 
-    def is_full_property_snapshot(self, message: dict[str, Any]) -> bool:
-        return self.state.full_property_coverage(message)
-
-    def snapshot_diagnostics(self) -> dict[str, Any]:
+    def diagnostics(self) -> dict[str, Any]:
         return {
-            "visible_nodes": len(self.state.nodes),
-            "rooms": len(self.state.rooms),
-            "groups": len(self.state.groups),
-            "unknown_property_nodes": self.state.unknown_summary(),
+            "state": str(self.state),
+            "connected": self.is_connected,
+            "last_full_sync_at": self.last_full_sync_at,
+            "last_full_sync_source": self.last_full_sync_source,
+            "last_disconnect_error": None,
+            "pending_writes": self.pending.diagnostics(now=asyncio.get_running_loop().time()),
+            "snapshot": {
+                "nodes": len(self.snapshot.nodes),
+                "rooms": len(self.snapshot.rooms),
+                "groups": len(self.snapshot.groups),
+                "unknown_property_nodes": self.snapshot.unknown_nodes_summary(),
+            },
         }
 
-    def has_pending_write(self, node_id: str | int, props: Any = None) -> bool:
-        return self.state.has_pending(node_id, props)
+    def on_state_change(self, listener: Any) -> Any:
+        return _reg(self._state_listeners, listener)
 
-    def write_diagnostics(self) -> dict[str, Any]:
-        return self.state.diagnostics(now=asyncio.get_running_loop().time())
+    def on_topology_change(self, listener: Any) -> Any:
+        return _reg(self._topology_listeners, listener)
 
-    def motor_tracking_diagnostics(self) -> dict[str, Any]:
-        return {"count": 0, "entries": []}
+    def on_nodes_change(self, listener: Any) -> Any:
+        return _reg(self._nodes_listeners, listener)
 
-    def add_event_listener(self, listener: Any) -> Any:
-        self._event_listeners.append(listener)
-
-        def remove() -> None:
-            self._event_listeners.remove(listener)
-
-        return remove
-
-    def add_property_listener(self, listener: Any) -> Any:
-        self._property_listeners.append(listener)
-
-        def remove() -> None:
-            self._property_listeners.remove(listener)
-
-        return remove
-
-    def add_session_listener(self, listener: Any) -> Any:
-        self._session_listeners.append(listener)
-
-        def remove() -> None:
-            self._session_listeners.remove(listener)
-
-        return remove
-
-    def add_state_listener(self, listener: Any) -> Any:
-        self._state_listeners.append(listener)
-
-        def remove() -> None:
-            self._state_listeners.remove(listener)
-
-        return remove
+    def on_event(self, listener: Any) -> Any:
+        return _reg(self._event_listeners, listener)
 
     def emit_event(self, event: GatewayEvent) -> None:
         for listener in list(self._event_listeners):
             listener(event)
 
     def update_node_params(self, node_id: str | int, params: dict[str, Any]) -> None:
-        result = self.state.apply_properties(
-            {
-                "method": "gateway_post.prop",
-                "nodes": [
-                    {
-                        "id": node_id,
-                        "nt": 2,
-                        "params": params,
-                    }
-                ],
-            }
-        )
-        self._forget_ended(result)
-        if result.visible_changed:
-            self._notify_state({"method": "gateway_post.prop"})
-
-    def readback_node_params(self, node_id: str | int, params: dict[str, Any]) -> None:
-        result = self.state.apply_properties(
-            {
-                "method": "gateway_get.node",
-                "nodes": [
-                    {
-                        "id": node_id,
-                        "nt": 2,
-                        "params": params,
-                    }
-                ],
-            },
-            match_batch_id=self._pending_batch_by_node.get(str(node_id)),
-        )
-        self._forget_ended(result)
-        if result.visible_changed:
-            self._notify_state({"method": "gateway_get.node"})
+        msg = {"method": "gateway_post.prop", "nodes": [{"id": node_id, "nt": 2, "params": params}]}
+        before = self._nodes_by_key()
+        changed = set(self.snapshot.apply_properties(msg))
+        changed.update(self.pending.confirm(msg))
+        self._emit_changes(before, changed, msg)
 
     def expire_pending_writes(self) -> None:
-        pending_nodes = [node.id for node in self.state.nodes.values() if self.state.has_pending(node.id)]
-        if not pending_nodes:
-            return
-        self.refreshed_node_ids.extend(pending_nodes)
-        result = self.state.expire_due(now=asyncio.get_running_loop().time() + 3600)
-        self._forget_ended(result)
-        if result.visible_changed:
-            self._notify_state({"method": "gateway_write.expired"})
-
-    def _forget_ended(self, result: Any) -> None:
-        ended = set(result.ended_batch_ids)
-        if not ended:
-            return
-        self._pending_batch_by_node = {
-            node_id: batch_id for node_id, batch_id in self._pending_batch_by_node.items() if batch_id not in ended
-        }
-
-    def _notify_state(self, message: dict[str, Any]) -> None:
-        event = VisibleStateChanged(reason=_state_reason(message), message=message)
-        for listener in list(self._state_listeners):
-            listener(event)
-
-    def _notify_session(
-        self,
-        current: GatewaySessionState,
-        *,
-        previous: str | GatewaySessionState | None = None,
-        error: BaseException | None = None,
-    ) -> None:
-        if previous is None:
-            previous_state = current
-        elif isinstance(previous, GatewaySessionState):
-            previous_state = previous
-        else:
-            previous_state = GatewaySessionState(previous)
-        event = SessionStatusChanged(previous=previous_state, current=current, error=error)
-        for listener in list(self._session_listeners):
-            listener(event)
+        before = self._nodes_by_key()
+        affected = self.pending.expire(now=asyncio.get_running_loop().time() + 3600)
+        self._emit_changes(before, affected, {"method": "pending.expired"})
 
     def replace_topology(self, fixture: dict[str, Any]) -> None:
         self.fixture = fixture
-        self.state.apply_topology(fixture)
-        for listener in list(self._state_listeners):
-            listener(
-                VisibleStateChanged(
-                    reason=StateChangeReason.TOPOLOGY_SYNC,
-                    message={"method": "gateway_sync.topology"},
-                )
-            )
+        self.snapshot.apply_topology(fixture, replace_existing=True)
+        self._notify_topology()
 
     def push_topology(self, fixture: dict[str, Any]) -> None:
         self.fixture = fixture
-        self.state.apply_topology(fixture, replace_existing=False)
+        self.snapshot.apply_topology(fixture, replace_existing=False)
+        self._notify_topology()
+
+    def _nodes_by_key(self) -> dict[str, Node]:
+        return {str(n.id): self.pending.apply(n) for n in self.snapshot.nodes.values()}
+
+    def _emit_changes(self, before_map: dict[str, Node], ids: set[Any], message: dict[str, Any]) -> None:
+        changes: list[PropertyChange] = []
+        for nid in ids:
+            after = self.node(nid)
+            if after is None:
+                continue
+            before = before_map.get(str(nid))
+            if before != after:
+                changes.append(PropertyChange(id=after.id, before=before, after=after, update=message))
+        if changes:
+            tup = tuple(changes)
+            for listener in list(self._nodes_listeners):
+                listener(tup)
+
+    def _notify_topology(self) -> None:
+        for listener in list(self._topology_listeners):
+            listener()
+
+    def _notify_state(self, state: ClientState, error: BaseException | None = None) -> None:
         for listener in list(self._state_listeners):
-            listener(
-                VisibleStateChanged(
-                    reason=StateChangeReason.TOPOLOGY_PUSH,
-                    message={"method": "gateway_post.topology"},
-                )
-            )
+            listener(state, error)
+
+
+def _reg(listeners: list[Any], fn: Any) -> Any:
+    listeners.append(fn)
+    return lambda: listeners.remove(fn) if fn in listeners else None
 
 
 @pytest.fixture
@@ -384,12 +313,15 @@ async def test_relay_switch_service_projects_acknowledged_target_until_gateway_p
 
         assert gateway.commands[-1].to_payload()["set"] == {"2-sp": False}
         assert hass.states.get(switch_entity_id).state == STATE_OFF
-        assert gateway.has_pending_write("switch-1", ["2-sp"])
 
+        # Matching push confirms the target without bouncing; subsequent push takes effect immediately.
         gateway.update_node_params("switch-1", {"2-sp": False})
         await hass.async_block_till_done()
-        assert hass.states.get(switch_entity_id).state == "off"
-        assert not gateway.has_pending_write("switch-1", ["2-sp"])
+        assert hass.states.get(switch_entity_id).state == STATE_OFF
+
+        gateway.update_node_params("switch-1", {"2-sp": True})
+        await hass.async_block_till_done()
+        assert hass.states.get(switch_entity_id).state == STATE_ON
     finally:
         await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
@@ -418,7 +350,6 @@ async def test_pending_write_for_current_value_does_not_republish_ha_state(
 
         after = hass.states.get(light_entity_id)
         assert after is not None
-        assert gateway.has_pending_write("light-1", ["p"])
         assert after.state == before.state
         assert after.attributes == before.attributes
         assert after.last_updated == before.last_updated
@@ -445,19 +376,15 @@ async def test_relay_switch_conflicting_gateway_push_resolves_at_write_deadline(
         )
         await hass.async_block_till_done()
         assert hass.states.get(switch_entity_id).state == STATE_OFF
-        assert gateway.has_pending_write("switch-1", ["2-sp"])
 
         gateway.update_node_params("switch-1", {"2-sp": True})
         await hass.async_block_till_done()
 
         assert hass.states.get(switch_entity_id).state == STATE_OFF
-        assert gateway.has_pending_write("switch-1", ["2-sp"])
 
         gateway.expire_pending_writes()
         await hass.async_block_till_done()
 
-        assert gateway.refreshed_node_ids == ["switch-1"]
-        assert not gateway.has_pending_write("switch-1", ["2-sp"])
         assert hass.states.get(switch_entity_id).state == STATE_ON
     finally:
         await hass.config_entries.async_unload(entry.entry_id)
@@ -875,7 +802,6 @@ async def test_identify_button_press_sends_light_blink_command(
             "nt": 2,
             "action": {"blink": {"repeat": 4, "type": "notify"}},
         }
-        assert not gateway.has_pending_write("light-1")
 
         await hass.services.async_call(
             "button",
@@ -889,7 +815,6 @@ async def test_identify_button_press_sends_light_blink_command(
             "nt": 4,
             "action": {"blink": {"repeat": 4, "type": "notify"}},
         }
-        assert not gateway.has_pending_write("group-node-1")
     finally:
         await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
@@ -898,7 +823,6 @@ async def test_identify_button_press_sends_light_blink_command(
 async def test_identify_button_press_fails_when_current_node_is_missing(
     hass: HomeAssistant,
     topology_fixture: dict[str, Any],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from custom_components.yeelight_pro.button import YeelightProIdentifyButton
 
@@ -910,9 +834,13 @@ async def test_identify_button_press_fails_when_current_node_is_missing(
         node = coordinator.node("light-1")
         assert node is not None
         button = YeelightProIdentifyButton(coordinator, node)
-        monkeypatch.setattr(coordinator, "node", lambda node_id: None)
 
-        with pytest.raises(YeelightProNodeUnavailableError) as err:
+        updated_fixture = deepcopy(topology_fixture)
+        updated_fixture["nodes"] = [item for item in updated_fixture["nodes"] if item["id"] != "light-1"]
+        gateway.replace_topology(updated_fixture)
+        await hass.async_block_till_done()
+
+        with pytest.raises(NodeUnavailableError) as err:
             await button.async_press()
 
         assert err.value.translation_key == "node_unavailable"
@@ -1176,7 +1104,7 @@ async def test_light_uses_product_specific_color_temperature_range(
         await hass.async_block_till_done()
 
 
-async def test_entity_inherits_non_polling_and_reads_committed_coordinator_data(
+async def test_entities_are_push_based_non_polling(
     hass: HomeAssistant,
     topology_fixture: dict[str, Any],
 ) -> None:
@@ -1188,15 +1116,8 @@ async def test_entity_inherits_non_polling_and_reads_committed_coordinator_data(
         node = coordinator.node("light-1")
         assert node is not None
         entity = YeelightProLight(coordinator, node)
-        committed_node = entity.node
 
         assert entity.should_poll is False
-        assert entity.is_on is True
-
-        gateway.state.nodes["light-1"] = replace(gateway.state.nodes["light-1"], params={"p": False})
-
-        assert gateway.visible_node("light-1").params["p"] is False
-        assert entity.node is committed_node
         assert entity.is_on is True
     finally:
         await hass.config_entries.async_unload(entry.entry_id)
@@ -1245,7 +1166,7 @@ async def test_light_action_raises_when_current_node_is_unavailable(
     entry = await _setup_entry(hass, gateway)
 
     try:
-        node = gateway.visible_node("light-1")
+        node = gateway.node("light-1")
         assert node is not None
         entity = YeelightProLight(entry.runtime_data, node)
         updated_fixture = deepcopy(topology_fixture)
@@ -1259,7 +1180,7 @@ async def test_light_action_raises_when_current_node_is_unavailable(
         await hass.async_block_till_done()
 
         command_count = len(gateway.commands)
-        with pytest.raises(YeelightProNodeUnavailableError) as err:
+        with pytest.raises(NodeUnavailableError) as err:
             await entity.async_turn_on()
 
         assert err.value.translation_key == "node_unavailable"
@@ -1295,11 +1216,10 @@ async def test_light_service_projects_acknowledged_target_through_intermediate_p
         assert state.state == STATE_ON
         assert state.attributes["brightness"] == 128
         assert state.attributes["color_temp_kelvin"] == 3000
-        assert gateway.has_pending_write("light-1", ["l", "ct"])
-        assert not gateway.has_pending_write("light-1", ["p"])
         target_props = dict(gateway.commands[-1].to_payload()["set"])
         assert target_props == {"l": 50, "ct": 3000}
 
+        # Intermediate stale push keeps projected l/ct; unprojected p=False takes effect immediately.
         gateway.update_node_params("light-1", {"p": True, "l": 80, "ct": 4000})
         await hass.async_block_till_done()
 
@@ -1307,17 +1227,13 @@ async def test_light_service_projects_acknowledged_target_through_intermediate_p
         assert state.state == STATE_ON
         assert state.attributes["brightness"] == 128
         assert state.attributes["color_temp_kelvin"] == 3000
-        assert gateway.has_pending_write("light-1", ["l", "ct"])
-        assert not gateway.has_pending_write("light-1", ["p"])
 
+        # Confirming target push clears the overlay so a subsequent external push updates HA immediately.
         gateway.update_node_params("light-1", target_props)
         await hass.async_block_till_done()
-
-        state = hass.states.get(light_entity_id)
-        assert state.state == STATE_ON
-        assert state.attributes["brightness"] == 128
-        assert state.attributes["color_temp_kelvin"] == 3000
-        assert not gateway.has_pending_write("light-1", ["l", "ct"])
+        gateway.update_node_params("light-1", {"l": 90})
+        await hass.async_block_till_done()
+        assert hass.states.get(light_entity_id).attributes["brightness"] == round(90 * 255 / 100)
     finally:
         await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
@@ -1335,7 +1251,7 @@ async def test_light_service_failed_write_does_not_create_pending_state(
         assert hass.states.get(light_entity_id).state == STATE_ON
 
         gateway.next_set_node_props_error = ProtocolError("missing write acknowledgement")
-        with pytest.raises(YeelightProProtocolActionError) as err:
+        with pytest.raises(ProtocolActionError) as err:
             await hass.services.async_call(
                 "light",
                 "turn_off",
@@ -1346,7 +1262,6 @@ async def test_light_service_failed_write_does_not_create_pending_state(
         assert err.value.translation_key == "gateway_protocol_error"
         await hass.async_block_till_done()
         assert gateway.commands[-1].to_payload()["set"] == {"p": False}
-        assert not gateway.has_pending_write("light-1", ["p"])
         assert hass.states.get(light_entity_id).state == STATE_ON
     finally:
         await hass.config_entries.async_unload(entry.entry_id)
@@ -1371,14 +1286,11 @@ async def test_light_write_deadline_keeps_entity_available_and_releases_raw(
         )
         await hass.async_block_till_done()
 
-        assert gateway.has_pending_write("light-1", ["p"])
         assert hass.states.get(light_entity_id).state == STATE_OFF
 
         gateway.expire_pending_writes()
         await hass.async_block_till_done()
 
-        assert gateway.refreshed_node_ids == ["light-1"]
-        assert not gateway.has_pending_write("light-1", ["p"])
         assert hass.states.get(light_entity_id).state == STATE_ON
     finally:
         await hass.config_entries.async_unload(entry.entry_id)
@@ -1413,16 +1325,20 @@ async def test_light_opposite_service_uses_latest_acknowledged_target(
         )
         await hass.async_block_till_done()
         assert hass.states.get(light_entity_id).state == STATE_ON
-        assert gateway.has_pending_write("light-1", ["p"])
 
+        # Stale p=False push from the earlier turn_off must not overwrite the latest ACKed p=True.
         gateway.update_node_params("light-1", {"p": False})
         await hass.async_block_till_done()
         assert hass.states.get(light_entity_id).state == STATE_ON
 
+        # Confirming p=True clears the overlay so a subsequent external p=False takes effect.
         gateway.update_node_params("light-1", {"p": True})
         await hass.async_block_till_done()
         assert hass.states.get(light_entity_id).state == STATE_ON
-        assert not gateway.has_pending_write("light-1", ["p"])
+
+        gateway.update_node_params("light-1", {"p": False})
+        await hass.async_block_till_done()
+        assert hass.states.get(light_entity_id).state == STATE_OFF
     finally:
         await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
@@ -1447,7 +1363,9 @@ async def test_light_flash_command_does_not_create_pending_state(
         await hass.async_block_till_done()
 
         assert gateway.commands[-1].to_payload()["action"] == {"blink": {"repeat": 4, "type": "urgent"}}
-        assert not gateway.has_pending_write("light-1")
+        gateway.update_node_params("light-1", {"p": False})
+        await hass.async_block_till_done()
+        assert hass.states.get(light_entity_id).state == STATE_OFF
     finally:
         await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
@@ -1792,10 +1710,14 @@ async def test_bath_heater_config_entities_project_acknowledged_target_until_pus
         )
         await hass.async_block_till_done()
         assert hass.states.get(fan_entity_id).attributes["percentage"] == 100
-        assert gateway.has_pending_write("bath-1", ["ve"])
+        gateway.update_node_params("bath-1", {"ve": 1})
+        await hass.async_block_till_done()
+        assert hass.states.get(fan_entity_id).attributes["percentage"] == 100
         gateway.update_node_params("bath-1", {"ve": 3})
         await hass.async_block_till_done()
-        assert not gateway.has_pending_write("bath-1", ["ve"])
+        gateway.update_node_params("bath-1", {"ve": 1})
+        await hass.async_block_till_done()
+        assert hass.states.get(fan_entity_id).attributes["percentage"] == 33
 
         await hass.services.async_call(
             "number",
@@ -1805,10 +1727,11 @@ async def test_bath_heater_config_entities_project_acknowledged_target_until_pus
         )
         await hass.async_block_till_done()
         assert float(hass.states.get(heat_number_entity_id).state) == 1.0
-        assert gateway.has_pending_write("bath-1", ["he"])
         gateway.update_node_params("bath-1", {"he": 1})
         await hass.async_block_till_done()
-        assert not gateway.has_pending_write("bath-1", ["he"])
+        gateway.update_node_params("bath-1", {"he": 2})
+        await hass.async_block_till_done()
+        assert float(hass.states.get(heat_number_entity_id).state) == 2.0
 
         await hass.services.async_call(
             "select",
@@ -1818,10 +1741,11 @@ async def test_bath_heater_config_entities_project_acknowledged_target_until_pus
         )
         await hass.async_block_till_done()
         assert hass.states.get(mode_entity_id).state == "mode_4"
-        assert gateway.has_pending_write("bath-1", ["bhm"])
         gateway.update_node_params("bath-1", {"bhm": 4})
         await hass.async_block_till_done()
-        assert not gateway.has_pending_write("bath-1", ["bhm"])
+        gateway.update_node_params("bath-1", {"bhm": 2})
+        await hass.async_block_till_done()
+        assert hass.states.get(mode_entity_id).state == "mode_2"
     finally:
         await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
@@ -1914,7 +1838,7 @@ async def test_unknown_property_nodes_are_diagnostics_only(
         from custom_components.yeelight_pro.diagnostics import async_get_config_entry_diagnostics
 
         diagnostics = await async_get_config_entry_diagnostics(hass, entry)
-        unknown = diagnostics["state"]["unknown_property_nodes"]
+        unknown = diagnostics["snapshot"]["unknown_property_nodes"]
         assert unknown["count"] == 1
         assert "nt=2;pt=None;params=l,p" in unknown["by_shape"]
     finally:
@@ -2012,7 +1936,6 @@ async def test_dream_curtain_slat_number_projects_writes_and_availability(
         )
         await hass.async_block_till_done()
         assert gateway.commands[-1].to_payload()["set"] == {"tra": 119}
-        assert not gateway.has_pending_write("curtain-1")
 
         gateway.update_node_params("curtain-1", {"trs": 0})
         await hass.async_block_till_done()
@@ -2032,49 +1955,45 @@ async def test_dream_curtain_slat_number_projects_writes_and_availability(
 async def test_dream_curtain_slat_direction_configuration_is_persistent(
     hass: HomeAssistant,
     topology_fixture: dict[str, Any],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fixture = deepcopy(topology_fixture)
     dream_curtain = next(node for node in fixture["nodes"] if node["id"] == "curtain-1")
     dream_curtain.update({"type": 6, "pt": 22})
     dream_curtain["params"].update({"cra": 119, "tra": 119, "trs": 1})
     gateway = FakeGateway(fixture)
-    monkeypatch.setattr(
-        "custom_components.yeelight_pro.coordinator.YeelightProGateway",
-        lambda *args, **kwargs: gateway,
-    )
-    entry = await _setup_entry(hass, gateway, reversed_dream_curtain_node_ids=["curtain-1"])
+    with patch("custom_components.yeelight_pro.coordinator.YeelightProClient", return_value=gateway):
+        entry = await _setup_entry(hass, gateway, reversed_dream_curtain_node_ids=["curtain-1"])
 
-    try:
-        slat_number_id = _entity_id_for_unique_id(hass, entry.entry_id, "_curtain-1_slat_position")
-        reverse_switch_id = _entity_id_for_unique_id(hass, entry.entry_id, "_curtain-1_reverse_slat_direction")
+        try:
+            slat_number_id = _entity_id_for_unique_id(hass, entry.entry_id, "_curtain-1_slat_position")
+            reverse_switch_id = _entity_id_for_unique_id(hass, entry.entry_id, "_curtain-1_reverse_slat_direction")
 
-        assert hass.states.get(reverse_switch_id).state == STATE_ON
-        assert float(hass.states.get(slat_number_id).state) == 34
+            assert hass.states.get(reverse_switch_id).state == STATE_ON
+            assert float(hass.states.get(slat_number_id).state) == 34
 
-        await hass.services.async_call(
-            "number",
-            "set_value",
-            {ATTR_ENTITY_ID: slat_number_id, "value": 66},
-            blocking=True,
-        )
-        await hass.async_block_till_done()
-        assert gateway.commands[-1].to_payload()["set"] == {"tra": 61}
+            await hass.services.async_call(
+                "number",
+                "set_value",
+                {ATTR_ENTITY_ID: slat_number_id, "value": 66},
+                blocking=True,
+            )
+            await hass.async_block_till_done()
+            assert gateway.commands[-1].to_payload()["set"] == {"tra": 61}
 
-        await hass.services.async_call(
-            "switch",
-            "turn_off",
-            {ATTR_ENTITY_ID: reverse_switch_id},
-            blocking=True,
-        )
-        await hass.async_block_till_done()
+            await hass.services.async_call(
+                "switch",
+                "turn_off",
+                {ATTR_ENTITY_ID: reverse_switch_id},
+                blocking=True,
+            )
+            await hass.async_block_till_done()
 
-        assert entry.options.get(CONF_REVERSED_DREAM_CURTAIN_NODE_IDS, []) == []
-        assert hass.states.get(reverse_switch_id).state == STATE_OFF
-        assert float(hass.states.get(slat_number_id).state) == 66
-    finally:
-        await hass.config_entries.async_unload(entry.entry_id)
-        await hass.async_block_till_done()
+            assert entry.options.get(CONF_REVERSED_DREAM_CURTAIN_NODE_IDS, []) == []
+            assert hass.states.get(reverse_switch_id).state == STATE_OFF
+            assert float(hass.states.get(slat_number_id).state) == 66
+        finally:
+            await hass.config_entries.async_unload(entry.entry_id)
+            await hass.async_block_till_done()
 
 
 async def test_cover_fabric_services_send_standard_commands(
@@ -2095,7 +2014,7 @@ async def test_cover_fabric_services_send_standard_commands(
         )
         await hass.async_block_till_done()
         assert gateway.commands[-1].to_payload()["set"] == {"tp": 66}
-        assert not gateway.has_pending_write("curtain-1")
+        assert hass.states.get(cover_entity_id).state == "opening"
         assert hass.states.get(cover_entity_id).attributes["current_position"] == 20
 
         await hass.services.async_call(
@@ -2106,7 +2025,59 @@ async def test_cover_fabric_services_send_standard_commands(
         )
         await hass.async_block_till_done()
         assert gateway.commands[-1].to_payload()["action"] == {"motorAdjust": {"type": "pause"}}
-        assert not gateway.has_pending_write("curtain-1")
+        assert hass.states.get(cover_entity_id).state == "open"
+    finally:
+        await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+
+
+async def test_color_light_color_mode_follows_protocol_m_param(
+    hass: HomeAssistant,
+    topology_fixture: dict[str, Any],
+) -> None:
+    fixture = deepcopy(topology_fixture)
+    fixture["nodes"].append(
+        {
+            "id": "color-light-1",
+            "nt": 2,
+            "type": 4,
+            "name": "Color Strip",
+            "params": {"p": True, "l": 70, "ct": 4000, "c": 16711680, "m": 1},
+        }
+    )
+    gateway = FakeGateway(fixture)
+    entry = await _setup_entry(hass, gateway)
+
+    try:
+        color_entity_id = _entity_id_for_unique_id(hass, entry.entry_id, "_color-light-1_light")
+        assert hass.states.get(color_entity_id).attributes["color_mode"] == "color_temp"
+
+        gateway.update_node_params("color-light-1", {"m": 2})
+        await hass.async_block_till_done()
+        assert hass.states.get(color_entity_id).attributes["color_mode"] == "rgb"
+    finally:
+        await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+
+
+async def test_air_conditioner_offline_when_aco_is_false(
+    hass: HomeAssistant,
+    topology_fixture: dict[str, Any],
+) -> None:
+    gateway = FakeGateway(topology_fixture)
+    entry = await _setup_entry(hass, gateway)
+
+    try:
+        ac_entity_id = _entity_id_for_unique_id(hass, entry.entry_id, "_air-1_air_conditioner_1")
+        assert hass.states.get(ac_entity_id).state == HVACMode.OFF
+
+        gateway.update_node_params("air-1", {"1-aco": False})
+        await hass.async_block_till_done()
+        assert hass.states.get(ac_entity_id).state == STATE_UNAVAILABLE
+
+        gateway.update_node_params("air-1", {"1-aco": True})
+        await hass.async_block_till_done()
+        assert hass.states.get(ac_entity_id).state == HVACMode.OFF
     finally:
         await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
@@ -2135,7 +2106,7 @@ async def _setup_entry(
     entry.add_to_hass(hass)
     if before_setup is not None:
         before_setup(entry)
-    with patch("custom_components.yeelight_pro.coordinator.YeelightProGateway", return_value=gateway):
+    with patch("custom_components.yeelight_pro.coordinator.YeelightProClient", return_value=gateway):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
     return entry
@@ -2147,15 +2118,6 @@ def _entity_id_for_unique_id(hass: HomeAssistant, entry_id: str, unique_id_suffi
         if entry.unique_id.endswith(unique_id_suffix):
             return entry.entity_id
     raise AssertionError(f"entity with unique id suffix {unique_id_suffix} not found")
-
-
-def _state_reason(message: dict[str, Any]) -> StateChangeReason:
-    method = message.get("method")
-    if method == "gateway_post.topology":
-        return StateChangeReason.TOPOLOGY_PUSH
-    if method == "gateway_post.prop":
-        return StateChangeReason.PROPERTY_PUSH
-    return StateChangeReason.GENERIC_PUSH
 
 
 def _trigger_info() -> dict[str, Any]:

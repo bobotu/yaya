@@ -10,10 +10,9 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import YeelightProCoordinator
 from .entity import YeelightProEntity
-from .gateway import is_knob_capable
-from .gateway.topology import DeviceType
 from .helpers import bool_param, device_type, node_unique_id, relay_channel_numbers, relay_prop_name
 from .platform import async_add_dynamic_entities
+from .protocol import DeviceType, has_knob
 
 PARALLEL_UPDATES = 0
 
@@ -48,9 +47,9 @@ def _binary_sensors_for_node(coordinator: YeelightProCoordinator, node: Any) -> 
         entities.append(YeelightProDoorBinarySensor(coordinator, node))
     if "alm" in node.params:
         entities.append(YeelightProAlarmBinarySensor(coordinator, node))
-    if "bc" in node.params or is_knob_capable(node):
+    if "bc" in node.params or has_knob(node):
         entities.append(YeelightProBatteryChargingBinarySensor(coordinator, node))
-    if coordinator.exposes_wireless_relay_diagnostics_for_node(node):
+    if coordinator.uses_wireless_relay_sensors(node):
         entities.extend(
             YeelightProRelayStateBinarySensor(coordinator, node, channel) for channel in relay_channel_numbers(node)
         )

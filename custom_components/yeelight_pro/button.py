@@ -10,7 +10,6 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import YeelightProCoordinator
 from .entity import YeelightProEntity, async_call_gateway
-from .gateway.devices import LightDevice
 from .helpers import light_device_type
 from .platform import async_add_dynamic_entities
 
@@ -41,6 +40,5 @@ class YeelightProIdentifyButton(YeelightProEntity, ButtonEntity):
         super().__init__(coordinator, node, "identify")
 
     async def async_press(self) -> None:
-        node = self.require_current_node()
-        device = LightDevice(node, self.coordinator.gateway)
-        await async_call_gateway(device.blink())
+        node = self.require_node()
+        await async_call_gateway(self.coordinator.client.blink(node.id, nt=node.nt))
