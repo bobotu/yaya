@@ -40,7 +40,7 @@ try:
     sys.modules["homeassistant"] = homeassistant
     sys.modules["homeassistant.const"] = homeassistant_const
 
-    TopologyNode = importlib.import_module("_yeelight_pro_helper_test.gateway.topology").TopologyNode
+    Node = importlib.import_module("_yeelight_pro_helper_test.protocol.models").Node
     helpers = importlib.import_module("_yeelight_pro_helper_test.helpers")
 finally:
     if _homeassistant is None:
@@ -58,18 +58,17 @@ event_subtypes_for_node = helpers.event_subtypes_for_node
 event_types_for_node = helpers.event_types_for_node
 indexed_props = helpers.indexed_props
 int_param = helpers.int_param
-orient_dream_curtain_slat_position = helpers.orient_dream_curtain_slat_position
+apply_slat_direction = helpers.apply_slat_direction
 relay_channel_numbers = helpers.relay_channel_numbers
 should_import_node = helpers.should_import_node
-switch_mode_for_node = helpers.switch_mode_for_node
-switch_node_is_relay_mode = helpers.switch_node_is_relay_mode
-switch_node_is_wireless_mode = helpers.switch_node_is_wireless_mode
-true_bool_param = helpers.true_bool_param
+switch_mode = helpers.switch_mode
+is_relay_switch = helpers.is_relay_switch
+is_wireless_switch = helpers.is_wireless_switch
 
 
 class HomeAssistantHelperTests(unittest.TestCase):
     def test_platform_param_helpers_preserve_bool_and_int_semantics(self) -> None:
-        node = TopologyNode.from_mapping(
+        node = Node.from_mapping(
             {
                 "id": "helpers",
                 "nt": 2,
@@ -91,11 +90,9 @@ class HomeAssistantHelperTests(unittest.TestCase):
         self.assertIs(bool_param(node, "int_true"), True)
         self.assertIs(bool_param(node, "int_false"), False)
         self.assertIsNone(bool_param(node, "text"))
-        self.assertIs(true_bool_param(node, "bool_value"), True)
-        self.assertIs(true_bool_param(node, "int_true"), False)
 
     def test_indexed_props_sorts_numeric_prefixes(self) -> None:
-        node = TopologyNode.from_mapping(
+        node = Node.from_mapping(
             {
                 "id": "indexed",
                 "nt": 2,
@@ -115,16 +112,16 @@ class HomeAssistantHelperTests(unittest.TestCase):
         for position in (0, 50, 66, 100):
             with self.subTest(position=position):
                 self.assertEqual(
-                    orient_dream_curtain_slat_position(position, reversed_=False),
+                    apply_slat_direction(position, reversed_=False),
                     position,
                 )
                 self.assertEqual(
-                    orient_dream_curtain_slat_position(position, reversed_=True),
+                    apply_slat_direction(position, reversed_=True),
                     100 - position,
                 )
 
     def test_knob_panel_without_channel_metadata_exports_wide_idx_fallback(self) -> None:
-        node = TopologyNode.from_mapping(
+        node = Node.from_mapping(
             {
                 "id": "knob-panel",
                 "nt": 2,
@@ -142,7 +139,7 @@ class HomeAssistantHelperTests(unittest.TestCase):
         )
 
     def test_event_types_follow_updated_property_type(self) -> None:
-        node = TopologyNode.from_mapping(
+        node = Node.from_mapping(
             {
                 "id": "panel",
                 "nt": 2,
@@ -156,7 +153,7 @@ class HomeAssistantHelperTests(unittest.TestCase):
         self.assertIn("knob_spin", event_types_for_node(updated))
 
     def test_multi_switch_relay_channels_use_explicit_topology_or_present_props(self) -> None:
-        topology_channels = TopologyNode.from_mapping(
+        topology_channels = Node.from_mapping(
             {
                 "id": "three-key",
                 "nt": 2,
@@ -165,7 +162,7 @@ class HomeAssistantHelperTests(unittest.TestCase):
                 "params": {"0-blp": True},
             }
         )
-        prop_channels = TopologyNode.from_mapping(
+        prop_channels = Node.from_mapping(
             {
                 "id": "prop-key",
                 "nt": 2,
@@ -178,32 +175,32 @@ class HomeAssistantHelperTests(unittest.TestCase):
         self.assertEqual(relay_channel_numbers(prop_channels), (1, 3))
 
     def test_switch_modes_default_to_relay_and_wireless_is_explicit(self) -> None:
-        node = TopologyNode.from_mapping({"id": "three-key", "nt": 2, "type": 13, "ch_num": 3})
+        node = Node.from_mapping({"id": "three-key", "nt": 2, "type": 13, "ch_num": 3})
 
-        self.assertEqual(switch_mode_for_node(node, {}), "relay")
-        self.assertTrue(switch_node_is_relay_mode(node, {}))
-        self.assertFalse(switch_node_is_wireless_mode(node, {}))
+        self.assertEqual(switch_mode(node, {}), "relay")
+        self.assertTrue(is_relay_switch(node, {}))
+        self.assertFalse(is_wireless_switch(node, {}))
 
         modes = {"three-key": "wireless"}
-        self.assertEqual(switch_mode_for_node(node, modes), "wireless")
-        self.assertFalse(switch_node_is_relay_mode(node, modes))
-        self.assertTrue(switch_node_is_wireless_mode(node, modes))
+        self.assertEqual(switch_mode(node, modes), "wireless")
+        self.assertFalse(is_relay_switch(node, modes))
+        self.assertTrue(is_wireless_switch(node, modes))
 
-        self.assertEqual(switch_mode_for_node(node, {"three-key": "invalid"}), "relay")
+        self.assertEqual(switch_mode(node, {"three-key": "invalid"}), "relay")
 
     def test_light_groups_are_imported_and_non_light_groups_are_not_imported(self) -> None:
-        light_group = TopologyNode.from_mapping({"id": "group-light", "nt": 4, "type": 3})
-        scene_group = TopologyNode.from_mapping({"id": "group-scene", "nt": 4, "type": 128})
-        subdevice = TopologyNode.from_mapping({"id": "subdevice", "nt": 2, "type": 128})
+        light_group = Node.from_mapping({"id": "group-light", "nt": 4, "type": 3})
+        scene_group = Node.from_mapping({"id": "group-scene", "nt": 4, "type": 128})
+        subdevice = Node.from_mapping({"id": "subdevice", "nt": 2, "type": 128})
 
         self.assertTrue(should_import_node(light_group))
         self.assertFalse(should_import_node(scene_group))
         self.assertTrue(should_import_node(subdevice))
 
     def test_room_filter_only_imports_selected_explicit_room(self) -> None:
-        kitchen = TopologyNode.from_mapping({"id": "kitchen-light", "nt": 2, "type": 3, "roomId": "room-1"})
-        bedroom = TopologyNode.from_mapping({"id": "bedroom-light", "nt": 2, "type": 3, "roomId": "room-2"})
-        unassigned = TopologyNode.from_mapping({"id": "unassigned-light", "nt": 2, "type": 3})
+        kitchen = Node.from_mapping({"id": "kitchen-light", "nt": 2, "type": 3, "roomId": "room-1"})
+        bedroom = Node.from_mapping({"id": "bedroom-light", "nt": 2, "type": 3, "roomId": "room-2"})
+        unassigned = Node.from_mapping({"id": "unassigned-light", "nt": 2, "type": 3})
 
         self.assertTrue(should_import_node(kitchen, import_room_ids=["room-1"]))
         self.assertFalse(should_import_node(bedroom, import_room_ids=["room-1"]))

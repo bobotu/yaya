@@ -20,13 +20,10 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DEFAULT_LIGHT_TRANSITION
 from .coordinator import YeelightProCoordinator
-from .entity import YeelightProEntity, async_call_gateway, async_set_node_props
-from .gateway.commands import BlinkType
-from .gateway.devices import LightDevice
-from .gateway.devices.light import color_temp_kelvin_range
-from .gateway.topology import DeviceType
+from .entity import YeelightProEntity, async_call_gateway, async_set_props
 from .helpers import int_param, light_device_type
 from .platform import async_add_dynamic_entities
+from .protocol import BlinkType, DeviceType, color_temp_kelvin_range
 
 # The gateway set_prop batcher owns write ordering and conflict splitting.
 # Let Home Assistant fan out multi-entity light service calls concurrently so
@@ -75,6 +72,17 @@ class YeelightProLight(YeelightProEntity, LightEntity):
     @property
     def color_mode(self) -> ColorMode | None:
         modes = self.supported_color_modes
+        if ColorMode.RGB in modes and ColorMode.COLOR_TEMP in modes:
+            # Dual-mode lights report both ct and c in params; m=1 selects color_temp and m=2 selects rgb.
+            mode = int_param(self.node, "m")
+            if mode == 1:
+                return ColorMode.COLOR_TEMP
+            if mode == 2:
+                return ColorMode.RGB
+            node = self.node
+            if node is not None and "ct" in node.params and "c" not in node.params:
+                return ColorMode.COLOR_TEMP
+            return ColorMode.RGB
         if ColorMode.RGB in modes:
             return ColorMode.RGB
         if ColorMode.COLOR_TEMP in modes:
@@ -112,16 +120,21 @@ class YeelightProLight(YeelightProEntity, LightEntity):
         return ((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        node = self.require_current_node()
+        node = self.require_node()
         brightness = kwargs.get(ATTR_BRIGHTNESS)
         brightness_percent = None if brightness is None else max(1, min(100, round(brightness * 100 / 255)))
         color_temperature = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
         rgb_color = kwargs.get(ATTR_RGB_COLOR)
         color = None if rgb_color is None else _rgb_to_int(rgb_color)
         flash = kwargs.get(ATTR_FLASH)
-        device = LightDevice(node, self.coordinator.gateway)
         if flash is not None:
-            await async_call_gateway(device.blink(blink_type=_flash_to_blink_type(flash)))
+            await async_call_gateway(
+                self.coordinator.client.blink(
+                    node.id,
+                    nt=node.nt,
+                    blink_type=_flash_to_blink_type(flash),
+                )
+            )
             return
         has_implicit_on_target = brightness_percent is not None or color_temperature is not None
         props: dict[str, Any] = {}
@@ -133,7 +146,7 @@ class YeelightProLight(YeelightProEntity, LightEntity):
             props["ct"] = color_temperature
         if color is not None:
             props["c"] = color
-        await async_set_node_props(
+        await async_set_props(
             self.coordinator,
             node,
             props,
@@ -141,8 +154,8 @@ class YeelightProLight(YeelightProEntity, LightEntity):
         )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        node = self.require_current_node()
-        await async_set_node_props(
+        node = self.require_node()
+        await async_set_props(
             self.coordinator,
             node,
             {"p": False},

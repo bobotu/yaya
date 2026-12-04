@@ -10,11 +10,11 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import DOMAIN
 from .coordinator import YeelightProCoordinator
 from .entity import YeelightProEntity
-from .gateway import TopologyNode
 from .helpers import node_key
+from .protocol import Node
 
-EntityFactory = Callable[[TopologyNode], Iterable[YeelightProEntity]]
-StaleUniqueIdFactory = Callable[[TopologyNode], Iterable[str]]
+EntityFactory = Callable[[Node], Iterable[YeelightProEntity]]
+StaleUniqueIdFactory = Callable[[Node], Iterable[str]]
 
 
 def async_add_dynamic_entities(
@@ -68,7 +68,7 @@ def async_add_dynamic_entities(
             async_add_entities(entities)
 
     _async_add_new_entities()
-    entry.async_on_unload(coordinator.async_add_listener(_async_add_new_entities))
+    entry.async_on_unload(coordinator.add_topology_listener(_async_add_new_entities))
 
 
 @callback
@@ -100,7 +100,7 @@ def _async_remove_stale_platform_entities(
     return removed_unique_ids
 
 
-def _dynamic_entity_signature(nodes: Iterable[TopologyNode]) -> tuple[object, ...]:
+def _dynamic_entity_signature(nodes: Iterable[Node]) -> tuple[object, ...]:
     return tuple(
         (
             node_key(node.id),

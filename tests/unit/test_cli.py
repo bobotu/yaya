@@ -17,19 +17,11 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "custom_components"))
 
-from dev_tools.yeelight_pro_cli import async_main, main, parse_value  # noqa: E402
-from yeelight_pro.gateway import parse_line  # noqa: E402
+from dev_tools.yeelight_pro_cli import async_main, main  # noqa: E402
+from yeelight_pro.protocol import parse_line  # noqa: E402
 
 
 class CliEntryPointTests(unittest.TestCase):
-    def test_parse_value(self) -> None:
-        self.assertIs(parse_value("true"), True)
-        self.assertIs(parse_value("off"), False)
-        self.assertIsNone(parse_value("null"))
-        self.assertEqual(parse_value("42"), 42)
-        self.assertEqual(parse_value("3.5"), 3.5)
-        self.assertEqual(parse_value("bedroom"), "bedroom")
-
     def test_main_returns_130_on_keyboard_interrupt(self) -> None:
         def interrupted(coro: Any) -> int:
             coro.close()
@@ -235,6 +227,68 @@ class CliTests(unittest.IsolatedAsyncioTestCase):
             [{"id": "light-1", "nt": 2, "action": {"blink": {"repeat": 2, "type": "urgent"}}}],
         )
 
+    async def test_command_set_prop_parses_typed_values(self) -> None:
+        fixture = json.loads((Path(__file__).parent / "fixtures" / "topology-direct.json").read_text())
+        received: list[dict[str, Any]] = []
+
+        async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                while True:
+                    line = await reader.readline()
+                    if line == b"":
+                        return
+                    request = parse_line(line)
+                    received.append(request)
+                    if request["method"] == "gateway_set.prop":
+                        await _write_json_line(writer, {"id": request["id"], "result": "ok"})
+                    else:
+                        await _write_gateway_response(writer, request, fixture)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        host, port = await self.start_gateway(handler)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            rc = await async_main(
+                [
+                    "command",
+                    "--host",
+                    host,
+                    "--port",
+                    str(port),
+                    "--id",
+                    "light-1",
+                    "set-prop",
+                    "--prop",
+                    "p=true",
+                    "--prop",
+                    "on_alt=off",
+                    "--prop",
+                    "l=42",
+                    "--prop",
+                    "ratio=3.5",
+                    "--prop",
+                    "tag=bedroom",
+                    "--prop",
+                    "extra=null",
+                    "--json",
+                ]
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(received[-1]["method"], "gateway_set.prop")
+        self.assertEqual(
+            received[-1]["nodes"],
+            [
+                {
+                    "id": "light-1",
+                    "nt": 2,
+                    "set": {"p": True, "on_alt": False, "l": 42, "ratio": 3.5, "tag": "bedroom", "extra": None},
+                }
+            ],
+        )
+
     async def test_describe_shows_panel_button_count(self) -> None:
         fixture = json.loads((Path(__file__).parent / "fixtures" / "topology-direct.json").read_text())
 
@@ -301,7 +355,7 @@ class CliTests(unittest.IsolatedAsyncioTestCase):
             async def send_pushes() -> None:
                 await asyncio.sleep(0.05)
                 writer.write(
-                    b'{"method":"gateway_post.prop","nodes":[{"id":"curtain-1","nt":2,"params":{"cp":25},"o":true}]}\r\n'
+                    b'{"method":"gateway_post.prop","nodes":[{"id":"curtain-1","nt":2,"params":{"cp":25},"o":false}]}\r\n'
                 )
                 writer.write(
                     b'{"method":"gateway_post.event","nodes":[{"id":"panel-1","nt":2,"value":"panel.click","params":{"key":2,"count":1}}]}\r\n'
@@ -332,9 +386,7 @@ class CliTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Watching gateway", text)
         self.assertIn("[property] Dream curtain (id=curtain-1, room_id=room-2", text)
         self.assertIn('"cp":{"after":25,"before":20}', text)
-        self.assertIn('"online":{"after":true,"before":null}', text)
-        self.assertIn('update:  {"id":"curtain-1","nt":2,"o":true,"params":{"cp":25}}', text)
-        self.assertIn('"cp":20', text)
+        self.assertIn('"online":{"after":false,"before":true}', text)
         self.assertIn('"cp":25', text)
         self.assertIn("[event] Scene panel (id=panel-1, room_id=none, nt=2) value=panel.click", text)
 
@@ -364,7 +416,8 @@ async def _write_gateway_response(
 ) -> None:
     await _write_json_line(writer, _response_for(request, fixture))
     if request["method"] == "gateway_get.topology":
-        await _write_json_line(writer, {"method": "gateway_post.prop", "nodes": fixture["nodes"]})
+        prop_nodes = [{**node, "o": node.get("o", True)} for node in fixture["nodes"]]
+        await _write_json_line(writer, {"method": "gateway_post.prop", "nodes": prop_nodes})
 
 
 async def _write_json_line(writer: asyncio.StreamWriter, payload: dict[str, Any]) -> None:

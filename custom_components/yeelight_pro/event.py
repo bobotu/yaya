@@ -9,9 +9,9 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import YeelightProCoordinator
 from .entity import YeelightProEntity
-from .gateway import GatewayEvent, is_knob_capable
 from .helpers import button_count, event_data, event_types_for_node, is_programmable_node, node_unique_id
 from .platform import async_add_dynamic_entities
+from .protocol import GatewayEvent, has_knob
 
 PARALLEL_UPDATES = 0
 
@@ -28,7 +28,7 @@ async def async_setup_entry(
         async_add_entities,
         lambda node: (
             [YeelightProButtonEvent(coordinator, node, index) for index in range(1, button_count(node) + 1)]
-            if is_programmable_node(node) and coordinator.exposes_events_for_node(node)
+            if is_programmable_node(node) and coordinator.uses_button_events(node)
             else []
         ),
         "event",
@@ -51,9 +51,9 @@ class YeelightProButtonEvent(YeelightProEntity, EventEntity):
     def __init__(self, coordinator: YeelightProCoordinator, node: Any, index: int) -> None:
         super().__init__(coordinator, node, f"control_{index}_events")
         self._index = index
-        self._attr_translation_key = "control_events" if is_knob_capable(node) else "key_events"
+        self._attr_translation_key = "control_events" if has_knob(node) else "key_events"
         self._attr_translation_placeholders = {"index": str(index)}
-        self._attr_icon = "mdi:tune-variant" if is_knob_capable(node) else "mdi:gesture-tap-button"
+        self._attr_icon = "mdi:tune-variant" if has_knob(node) else "mdi:gesture-tap-button"
 
     @property
     def event_types(self) -> list[str]:

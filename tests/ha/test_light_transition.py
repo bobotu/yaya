@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -10,74 +9,96 @@ pytest.importorskip("homeassistant")
 pytest.importorskip("pytest_homeassistant_custom_component")
 
 from homeassistant.components.light import ATTR_BRIGHTNESS, ATTR_COLOR_TEMP_KELVIN, ATTR_RGB_COLOR, ATTR_TRANSITION
+from homeassistant.const import ATTR_ENTITY_ID, CONF_HOST, CONF_PORT
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.yeelight_pro.const import DEFAULT_LIGHT_TRANSITION
-from custom_components.yeelight_pro.gateway import DeviceType, NodeType, TopologyNode
-from custom_components.yeelight_pro.light import YeelightProLight
+from custom_components.yeelight_pro.const import CONF_DEFAULT_LIGHT_TRANSITION, DEFAULT_LIGHT_TRANSITION, DOMAIN
+from tests._in_memory_gateway import FixtureGateway
+
+pytestmark = pytest.mark.usefixtures("enable_custom_integrations")
 
 
-def _light(
-    default_transition: float = DEFAULT_LIGHT_TRANSITION,
+async def _setup_color_light(
+    hass: HomeAssistant,
     *,
     is_on: bool = False,
-) -> tuple[YeelightProLight, TopologyNode]:
-    node = TopologyNode(
-        id="light-1",
-        nt=NodeType.MESH_SUBDEVICE,
-        type=DeviceType.LIGHT_BRIGHTNESS,
-        params={"p": is_on},
+    default_transition: float = DEFAULT_LIGHT_TRANSITION,
+) -> tuple[MockConfigEntry, FixtureGateway, str]:
+    fixture = {
+        "nodes": [
+            {
+                "id": "light-1",
+                "nt": 2,
+                "type": 4,
+                "name": "Color Light",
+                "params": {"p": is_on, "l": 50, "ct": 4000, "c": 0, "m": 1},
+            }
+        ],
+        "groups": [],
+        "rooms": [],
+    }
+    gateway = FixtureGateway(fixture)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_HOST: "192.0.2.10", CONF_PORT: 65443},
+        options={CONF_DEFAULT_LIGHT_TRANSITION: default_transition},
     )
-    coordinator = SimpleNamespace(
-        default_light_transition=default_transition,
-        gateway=object(),
-        gateway_id="192.0.2.10:65443",
-        node=lambda node_id: node if node_id == node.id else None,
+    entry.add_to_hass(hass)
+    with patch("asyncio.open_connection", side_effect=gateway.open_connection):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    registry = er.async_get(hass)
+    entity_id = next(
+        item.entity_id
+        for item in er.async_entries_for_config_entry(registry, entry.entry_id)
+        if item.unique_id.endswith("_light-1_light")
     )
-    return YeelightProLight(coordinator, node), node  # type: ignore[arg-type]
+    return entry, gateway, entity_id
 
 
 @pytest.mark.parametrize(
-    ("default_transition", "method_name", "expected_props", "expected_duration"),
+    ("default_transition", "service", "service_data", "expected_set", "expected_duration"),
     [
-        (DEFAULT_LIGHT_TRANSITION, "async_turn_on", {"p": True}, 500),
-        (2.0, "async_turn_off", {"p": False}, 2000),
+        (DEFAULT_LIGHT_TRANSITION, "turn_on", {}, {"p": True}, 500),
+        (2.0, "turn_off", {}, {"p": False}, 2000),
+        (2.0, "turn_on", {ATTR_TRANSITION: 0}, {"p": True}, 0),
     ],
 )
-async def test_light_uses_default_transition(
+async def test_light_service_sends_configured_or_explicit_transition_duration(
+    hass: HomeAssistant,
     default_transition: float,
-    method_name: str,
-    expected_props: dict[str, bool],
+    service: str,
+    service_data: dict[str, Any],
+    expected_set: dict[str, Any],
     expected_duration: int,
 ) -> None:
-    light, node = _light(default_transition)
-
-    with patch("custom_components.yeelight_pro.light.async_set_node_props", new=AsyncMock()) as set_props:
-        await getattr(light, method_name)()
-
-    set_props.assert_awaited_once_with(
-        light.coordinator,
-        node,
-        expected_props,
-        duration=expected_duration,
+    entry, gateway, entity_id = await _setup_color_light(
+        hass,
+        is_on=(service == "turn_off"),
+        default_transition=default_transition,
     )
+    try:
+        await hass.services.async_call(
+            "light",
+            service,
+            {ATTR_ENTITY_ID: entity_id, **service_data},
+            blocking=True,
+        )
+        await hass.async_block_till_done()
 
-
-async def test_explicit_transition_overrides_default_including_zero() -> None:
-    light, node = _light(2.0)
-
-    with patch("custom_components.yeelight_pro.light.async_set_node_props", new=AsyncMock()) as set_props:
-        await light.async_turn_on(**{ATTR_TRANSITION: 0})
-
-    set_props.assert_awaited_once_with(
-        light.coordinator,
-        node,
-        {"p": True},
-        duration=0,
-    )
+        assert len(gateway.set_prop_requests) == 1
+        node_cmd = gateway.set_prop_requests[0]["nodes"][0]
+        assert node_cmd["set"] == expected_set
+        assert node_cmd["duration"] == expected_duration
+    finally:
+        await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
 
 
 @pytest.mark.parametrize(
-    ("is_on", "kwargs", "expected_props"),
+    ("is_on", "service_data", "expected_set"),
     [
         (True, {ATTR_BRIGHTNESS: 128}, {"l": 50}),
         (True, {ATTR_COLOR_TEMP_KELVIN: 3000}, {"ct": 3000}),
@@ -89,19 +110,26 @@ async def test_explicit_transition_overrides_default_including_zero() -> None:
         (False, {}, {"p": True}),
     ],
 )
-async def test_light_uses_implicit_power_for_brightness_and_temperature(
+async def test_light_turn_on_wire_payload_handles_implicit_and_explicit_power(
+    hass: HomeAssistant,
     is_on: bool,
-    kwargs: dict[str, Any],
-    expected_props: dict[str, Any],
+    service_data: dict[str, Any],
+    expected_set: dict[str, Any],
 ) -> None:
-    light, node = _light(is_on=is_on)
+    entry, gateway, entity_id = await _setup_color_light(hass, is_on=is_on)
+    try:
+        await hass.services.async_call(
+            "light",
+            "turn_on",
+            {ATTR_ENTITY_ID: entity_id, **service_data},
+            blocking=True,
+        )
+        await hass.async_block_till_done()
 
-    with patch("custom_components.yeelight_pro.light.async_set_node_props", new=AsyncMock()) as set_props:
-        await light.async_turn_on(**kwargs)
-
-    set_props.assert_awaited_once_with(
-        light.coordinator,
-        node,
-        expected_props,
-        duration=500,
-    )
+        assert len(gateway.set_prop_requests) == 1
+        node_cmd = gateway.set_prop_requests[0]["nodes"][0]
+        assert node_cmd["set"] == expected_set
+        assert node_cmd["duration"] == 500
+    finally:
+        await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()

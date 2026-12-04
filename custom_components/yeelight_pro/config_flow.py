@@ -12,6 +12,7 @@ from homeassistant.const import CONF_HOST, CONF_PORT, UnitOfTime
 from homeassistant.core import callback
 from homeassistant.helpers import selector
 
+from .client import YeelightProClient
 from .const import (
     CONF_DEFAULT_LIGHT_TRANSITION,
     CONF_IMPORT_ROOM_IDS,
@@ -27,9 +28,8 @@ from .const import (
     SWITCH_MODE_RELAY,
     SWITCH_MODE_WIRELESS,
 )
-from .gateway import TopologyNode, YeelightProError
-from .helpers import is_switch_mode_configurable_node, node_key
-from .session import YeelightProGateway
+from .helpers import has_switch_mode, node_key
+from .protocol import Node, YeelightProError
 
 
 class CannotConnect(Exception):
@@ -60,7 +60,7 @@ class YeelightProConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             host = user_input[CONF_HOST]
             port = user_input.get(CONF_PORT, DEFAULT_PORT)
             try:
-                gateway_options = await _async_validate_gateway(host, port)
+                gateway_options = await _async_fetch_gateway_options(host, port)
             except CannotConnect:
                 errors["base"] = "cannot_connect"
             else:
@@ -96,7 +96,7 @@ class YeelightProConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="import_filter",
             data_schema=_import_filter_schema(
-                import_room_ids=_all_room_option_values(self._gateway_options.room_options),
+                import_room_ids=[str(option["value"]) for option in self._gateway_options.room_options],
                 room_options=self._gateway_options.room_options,
                 wireless_switch_node_ids=[],
                 switch_options=self._gateway_options.switch_options,
@@ -123,7 +123,7 @@ class YeelightProOptionsFlow(config_entries.OptionsFlow):
 
         errors: dict[str, str] = {}
         try:
-            gateway_options = await _async_gateway_options(
+            gateway_options = await _async_fetch_gateway_options(
                 self.config_entry.data[CONF_HOST],
                 self.config_entry.data.get(CONF_PORT, DEFAULT_PORT),
             )
@@ -160,24 +160,20 @@ class YeelightProOptionsFlow(config_entries.OptionsFlow):
         )
 
 
-async def _async_validate_gateway(host: str, port: int) -> GatewayOptions:
-    return await _async_gateway_options(host, port)
-
-
-async def _async_gateway_options(host: str, port: int) -> GatewayOptions:
-    gateway = YeelightProGateway(host, port=port, request_timeout=DEFAULT_REQUEST_TIMEOUT)
+async def _async_fetch_gateway_options(host: str, port: int) -> GatewayOptions:
+    client = YeelightProClient(host, port=port, request_timeout=DEFAULT_REQUEST_TIMEOUT)
     try:
         async with asyncio.timeout(DEFAULT_REQUEST_TIMEOUT + 2):
-            await gateway.connect()
-            await gateway.sync(include_rooms=True)
+            await client.connect()
+            await client.sync(include_rooms=True)
             return GatewayOptions(
-                room_options=_room_options(gateway.room_records()),
-                switch_options=_switch_options(gateway.visible_nodes()),
+                room_options=_room_options(client.rooms()),
+                switch_options=_switch_options(client.nodes(), client=client),
             )
     except (OSError, TimeoutError, YeelightProError) as exc:
         raise CannotConnect from exc
     finally:
-        await gateway.close()
+        await client.close()
 
 
 def _import_filter_schema(
@@ -271,13 +267,29 @@ def _selected_room_options(room_ids: list[str] | Any) -> list[selector.SelectOpt
     return [{"value": str(room_id), "label": str(room_id)} for room_id in room_ids]
 
 
-def _switch_options(nodes: list[TopologyNode] | Any) -> list[selector.SelectOptionDict]:
-    options: list[selector.SelectOptionDict] = []
+def _switch_options(
+    nodes: list[Node] | Any,
+    *,
+    client: YeelightProClient | None = None,
+) -> list[selector.SelectOptionDict]:
+    raw_items: list[tuple[Node, str]] = []
+    name_counts: dict[str, int] = {}
     for node in nodes:
-        if not isinstance(node, TopologyNode) or not is_switch_mode_configurable_node(node):
+        if not isinstance(node, Node) or not has_switch_mode(node):
             continue
         node_id = node_key(node.id)
-        label = node.name if isinstance(node.name, str) and node.name else node_id
+        base = node.name if isinstance(node.name, str) and node.name else node_id
+        raw_items.append((node, base))
+        name_counts[base] = name_counts.get(base, 0) + 1
+
+    options: list[selector.SelectOptionDict] = []
+    for node, base in raw_items:
+        node_id = node_key(node.id)
+        label = base
+        if name_counts[base] > 1:
+            room_id = client.room_id_for_node(node) if client is not None else node.room_id
+            room_name = client.room_name(room_id) if client is not None else None
+            label = f"{room_name} - {base}" if room_name else f"{base} ({node_id})"
         options.append({"value": node_id, "label": label})
     return sorted(options, key=lambda item: item["label"])
 
@@ -305,10 +317,6 @@ def _wireless_switch_node_ids(
     )
 
 
-def _all_room_option_values(room_options: list[selector.SelectOptionDict]) -> list[str]:
-    return [str(option["value"]) for option in room_options]
-
-
 def _selected_or_all_room_ids(room_ids: list[str] | Any, room_options: list[selector.SelectOptionDict]) -> list[str]:
     selected = [str(room_id) for room_id in room_ids]
-    return selected if selected else _all_room_option_values(room_options)
+    return selected if selected else [str(option["value"]) for option in room_options]

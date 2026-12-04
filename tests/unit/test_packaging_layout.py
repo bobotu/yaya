@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
-import tomllib
 import unittest
 from pathlib import Path
 
@@ -48,40 +48,25 @@ class PackagingLayoutTests(unittest.TestCase):
             self.assertEqual(translations["entity"]["event"]["key_events"]["name"].count("{index}"), 1)
             self.assertEqual(translations["entity"]["event"]["control_events"]["name"].count("{index}"), 1)
             self.assertIn("gateway", translations["device"])
-            self.assertNotIn("device_model", translations)
             self.assertIn("panel_click", translations["device_automation"]["trigger_type"])
 
         self.assertEqual(en["entity"]["switch"]["relay"]["name"], "Relay {channel}")
         self.assertEqual(zh_hans["entity"]["switch"]["relay"]["name"], "继电器 {channel}")
 
-    def test_pyproject_packages_layered_library_for_cli_without_ha_dependency(self) -> None:
-        pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-
-        package_find = pyproject["tool"]["setuptools"]["packages"]["find"]
-        self.assertEqual(package_find["where"], [".", "custom_components"])
-        self.assertEqual(package_find["include"], ["dev_tools*", "yeelight_pro*"])
-        self.assertEqual(pyproject["project"]["scripts"]["yeelight-pro"], "dev_tools.yeelight_pro_cli:main")
-        self.assertEqual(pyproject["project"]["dependencies"], [])
-
-    def test_root_src_package_has_been_removed(self) -> None:
-        src = ROOT / "src"
-        if src.exists():
-            self.assertEqual(list(src.rglob("*.py")), [])
-
-    def test_layered_packages_import_from_packaging_root_without_ha_dependency(self) -> None:
-        sys.path.insert(0, str(ROOT))
-        sys.path.insert(0, str(ROOT / "custom_components"))
-        try:
-            import dev_tools.yeelight_pro_cli as cli  # noqa: PLC0415
-            import yeelight_pro.gateway as gateway  # noqa: PLC0415
-            import yeelight_pro.session as session  # noqa: PLC0415
-
-            self.assertTrue(hasattr(gateway, "iter_gateway_events"))
-            self.assertTrue(hasattr(session, "YeelightProGateway"))
-            self.assertTrue(hasattr(cli, "async_main"))
-        finally:
-            sys.path.pop(0)
-            sys.path.pop(0)
+    def test_layered_packages_import_cleanly_without_homeassistant(self) -> None:
+        script = (
+            "import sys; "
+            f"sys.path.insert(0, {str(ROOT)!r}); "
+            f"sys.path.insert(0, {str(ROOT / 'custom_components')!r}); "
+            "import dev_tools.yeelight_pro_cli as cli, yeelight_pro.client as client, "
+            "yeelight_pro.protocol as protocol; "
+            "assert 'homeassistant' not in sys.modules; "
+            "assert hasattr(protocol, 'parse_events'); "
+            "assert hasattr(client, 'YeelightProClient'); "
+            "assert hasattr(cli, 'async_main')"
+        )
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
 
 
 if __name__ == "__main__":

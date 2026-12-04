@@ -13,9 +13,9 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import YeelightProCoordinator
 from .entity import YeelightProEntity
-from .gateway import is_knob_capable
 from .helpers import int_param
 from .platform import async_add_dynamic_entities
+from .protocol import has_knob
 
 PARALLEL_UPDATES = 0
 
@@ -48,7 +48,7 @@ SENSOR_DESCRIPTIONS: tuple[YeelightProSensorDescription, ...] = (
         device_class=SensorDeviceClass.BATTERY,
         entity_category=EntityCategory.DIAGNOSTIC,
         native_unit_of_measurement=PERCENTAGE,
-        exists_fn=lambda node: "bp" in node.params or is_knob_capable(node),
+        exists_fn=lambda node: "bp" in node.params or has_knob(node),
         value_fn=lambda node: int_param(node, "bp"),
     ),
     YeelightProSensorDescription(

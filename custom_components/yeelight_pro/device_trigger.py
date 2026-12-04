@@ -25,14 +25,14 @@ TRIGGER_SCHEMA = DEVICE_TRIGGER_BASE_SCHEMA.extend(
 
 
 async def async_get_triggers(hass: HomeAssistant, device_id: str) -> list[dict[str, str]]:
-    coordinator, entry, node_id = _coordinator_entry_node_for_device(hass, device_id)
+    coordinator, entry, node_id = _resolve_device(hass, device_id)
     if coordinator is None or entry is None or node_id is None:
         return []
 
     node = coordinator.node(node_id)
     if node is None:
         return []
-    if not coordinator.exposes_events_for_node(node):
+    if not coordinator.uses_button_events(node):
         return []
 
     triggers: list[dict[str, str]] = []
@@ -78,14 +78,14 @@ async def async_attach_trigger(
 
 async def async_validate_trigger_config(hass: HomeAssistant, config: dict[str, Any]) -> dict[str, Any]:
     config = TRIGGER_SCHEMA(config)
-    coordinator, _entry, node_id = _coordinator_entry_node_for_device(hass, config[CONF_DEVICE_ID])
+    coordinator, _entry, node_id = _resolve_device(hass, config[CONF_DEVICE_ID])
     if coordinator is None or node_id is None:
         raise vol.Invalid("Unknown Yeelight Pro device trigger device")
 
     node = coordinator.node(node_id)
     if node is None:
         raise vol.Invalid("Unknown Yeelight Pro device trigger node")
-    if not coordinator.exposes_events_for_node(node):
+    if not coordinator.uses_button_events(node):
         raise vol.Invalid("Unsupported Yeelight Pro device trigger mode")
 
     event_type = config[CONF_TYPE]
@@ -108,7 +108,7 @@ def _trigger(device_id: str, event_type: str, subtype: str | None = None) -> dic
     return trigger
 
 
-def _coordinator_entry_node_for_device(
+def _resolve_device(
     hass: HomeAssistant,
     device_id: str,
 ) -> tuple[YeelightProCoordinator | None, ConfigEntry | None, str | int | None]:

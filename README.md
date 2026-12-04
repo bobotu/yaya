@@ -35,28 +35,27 @@ is not vendored into this repository.
 
 ## What it does
 
-The repository contains a standalone async Python protocol/session layer and a
-Home Assistant custom integration under `custom_components/yeelight_pro`.
+The repository has a standalone asyncio protocol and client library under
+`custom_components/yeelight_pro/protocol/` and `custom_components/yeelight_pro/client/`,
+plus a Home Assistant integration under `custom_components/yeelight_pro/`:
 
 - UDP gateway discovery for `YEELIGHT_GATEWAY_CONTROL_DISCOVER` on port `1982`.
-- TCP RPC client for `65443/tcp`.
-- UTF-8 JSON messages separated by `\r\n`.
-- Request id matching for `gateway_get.*` and explicit `gateway_set.prop`.
-- Push dispatch for `gateway_post.topology`, `gateway_post.prop`, and
-  `gateway_post.event`.
-- Device models for lights, relay switches, curtains, panels/knobs, sensors,
-  air conditioners, and bath heaters.
+- TCP JSON-RPC transport on port `65443` with UTF-8 `\r\n` framing, `id`-matched
+  `gateway_get.*` and `gateway_set.prop` calls, and push handling for
+  `gateway_post.topology`, `gateway_post.prop`, and `gateway_post.event`.
+- 4-state client lifecycle (`DISCONNECTED`, `SYNCING`, `READY`, `CLOSED`) with
+  topology-triggered full property sync and concurrent `gateway_get.node` plus
+  `gateway_get.group` fallback polling.
+- `WriteBatcher` (10 ms FIFO batching with configurable per-light delay steps)
+  and `PendingWrites` (4 s post-ACK target window until matching pushes arrive).
+- Native curtain motion from `cp` and `tp`, plus lights, relay switches, panels,
+  knobs, sensors, air conditioners, and bath heaters.
 - Home Assistant platforms for light, cover, switch, climate, fan, number,
   select, sensor, binary sensor, event entities, and device triggers.
-- Offline tests using local fixtures and fake TCP gateways.
+- Offline unit and Home Assistant tests against fake gateways.
 
-The client is read-only until caller code explicitly invokes write methods such
-as `set_prop()` or a typed device control method.
-
-The gateway acknowledgement and state-reporting model requires bounded
-acknowledged-write projection followed by observation-based reconciliation. See
-[State synchronization](docs/state-synchronization.md) for the public state
-contract and runtime data flow.
+The client stays read-only until caller code invokes write methods such as
+`set_node_props()`, `motor_adjust()`, or `blink()`.
 
 ## Home Assistant installation
 
@@ -146,15 +145,10 @@ action.
   when topology does not expose `ch_num` or `cids`. In that case the HA device
   trigger list intentionally exposes key/idx `1..6` so real events are not
   hidden from the automation UI.
-- After the gateway acknowledges a property write, its target is projected to
-  Home Assistant while the integration waits for a matching observation. The
-  LAN protocol does not
-  attach timestamps, sequence numbers, or command correlation ids to pushes, so
-  a delayed full/changed-state sync can be indistinguishable from a fresh
-  external change. Conflicting observations update the internal raw snapshot
-  without making the visible state jump. A delayed node/group readback and a
-  bounded deadline eventually confirm the target or expose the latest observed
-  state; neither path marks the node unavailable.
+- After the gateway acknowledges `gateway_set.prop`, `PendingWrites` keeps the
+  acknowledged property values visible for up to 4 seconds past any command
+  `delay` or `duration`. Each key clears as soon as a matching delta push arrives
+  or the window expires, with no pre-ACK hold and no background `get_node` polling.
 - Closely timed light writes share one gateway request. A configurable per-node
   delay, 75 ms by default, compensates for sequential mesh dispatch so larger
   multi-light operations begin more nearly together. Set it to 0 to disable

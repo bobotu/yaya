@@ -9,10 +9,10 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import YeelightProCoordinator
-from .entity import YeelightProEntity, async_set_node_props
-from .gateway.topology import DeviceType
+from .entity import YeelightProEntity, async_set_props
 from .helpers import device_type
 from .platform import async_add_dynamic_entities
+from .protocol import DeviceType
 
 PARALLEL_UPDATES = 1
 
@@ -78,9 +78,9 @@ class YeelightProBathHeaterFan(YeelightProEntity, FanEntity):
         await self.async_set_percentage(0)
 
     async def async_set_percentage(self, percentage: int) -> None:
-        node = self.require_current_node()
+        node = self.require_node()
         level = max(0, min(3, round(percentage * 3 / 100)))
-        await async_set_node_props(self.coordinator, node, {self._prop: level})
+        await async_set_props(self.coordinator, node, {self._prop: level})
 
 
 def _level(node: Any, prop: str) -> int | None:
