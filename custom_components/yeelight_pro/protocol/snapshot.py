@@ -152,6 +152,23 @@ class GatewaySnapshot:
     def apply_scenes(self, message: Mapping[str, Any]) -> None:
         self.scenes.update(_items_by_id(list_payload(message, "scenes")))
 
+    def commit_params(self, updates_by_node: Mapping[NodeId, Mapping[str, Any]]) -> set[NodeId]:
+        """Commit acknowledged write targets directly into the node snapshot."""
+        changed: set[NodeId] = set()
+        for node_id, props in updates_by_node.items():
+            if not props:
+                continue
+            current = self.node(node_id)
+            if current is None:
+                continue
+            params = dict(current.params)
+            params.update(props)
+            if params == current.params:
+                continue
+            self.nodes[current.id] = replace(current, params=params)
+            changed.add(current.id)
+        return changed
+
     def is_full_prop_push(self, message: Mapping[str, Any]) -> bool:
         """Return True when a property push covers all topology nodes with an explicit online flag."""
         items_by_id = {

@@ -25,7 +25,8 @@ from yeelight_pro.protocol import (  # noqa: E402
 def _node_1_client_with_fixture(
     params: dict[str, Any],
     *,
-    settle_margin: float = 4.0,
+    guard_margin: float = 4.0,
+    reconcile_after_write: bool = True,
     set_prop_batch_delay: float = 0.0,
     light_batch_delay_step_ms: int = 75,
     on_set_prop: Any = None,
@@ -38,7 +39,8 @@ def _node_1_client_with_fixture(
     gw = FixtureGateway(fixture, on_set_prop=on_set_prop)
     client = YeelightProClient(
         "fake",
-        settle_margin=settle_margin,
+        guard_margin=guard_margin,
+        reconcile_after_write=reconcile_after_write,
         set_prop_batch_delay=set_prop_batch_delay,
         light_batch_delay_step_ms=light_batch_delay_step_ms,
         open_connection=gw.open_connection,
@@ -263,22 +265,114 @@ class ClientBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_second_dim_command_refreshes_implicit_power_window(self) -> None:
         changes_seen: list[dict[str, Any]] = []
-        gw, client = _node_1_client_with_fixture({"p": False, "l": 10}, settle_margin=0.08, set_prop_batch_delay=0.0)
+        gw, client = _node_1_client_with_fixture({"p": False, "l": 10}, guard_margin=0.08, set_prop_batch_delay=0.0)
         await client.connect()
         await client.sync(include_groups=False)
         client.on_nodes_change(lambda changes: changes_seen.extend(dict(c.after.params) for c in changes))
 
         await client.set_node_props(1, {"p": True, "l": 80})
+        gw.push_prop([{"id": 1, "params": {"p": False, "l": 40}}])
         await asyncio.sleep(0.05)
+        self.assertEqual(client.node(1).params, {"p": True, "l": 80})
+
         await client.set_node_props(1, {"l": 10})
         await asyncio.sleep(0.05)
 
-        # Past the first 0.08s deadline (0.05 + 0.05 = 0.10s), but before the refreshed second deadline.
+        # Past the first 0.08s guard (0.05 + 0.05 = 0.10s), stale echo is still suppressed by the refreshed guard.
+        gw.push_prop([{"id": 1, "params": {"p": False}}])
+        await asyncio.sleep(0.01)
         self.assertEqual(client.node(1).params, {"p": True, "l": 10})
 
-        await asyncio.sleep(0.06)
+        # Once the refreshed guard ends without confirmation, post-write reconcile settles to gateway cache (p=False).
+        await asyncio.sleep(0.08)
         self.assertEqual(client.node(1).params, {"p": False, "l": 10})
         self.assertEqual(changes_seen[-1], {"p": False, "l": 10})
+        self.assertIn("gateway_get.node", [req["method"] for req in gw.requests])
+        await client.close()
+
+    async def test_lossy_push_converged_in_gateway_cache_never_bounces_on_reconcile(self) -> None:
+        gw = FixtureGateway(
+            {
+                "nodes": [
+                    {"id": 1, "nt": 2, "type": 3, "o": True, "params": {"p": True, "l": 50}},
+                    {"id": 200, "nt": 4, "type": 3, "o": True, "params": {"p": True, "l": 50}},
+                ],
+                "groups": [{"id": 200, "nt": 4, "o": True, "params": {"p": True, "l": 50}}],
+                "rooms": [],
+            }
+        )
+        client = YeelightProClient(
+            "fake",
+            guard_margin=0.05,
+            set_prop_batch_delay=0.0,
+            open_connection=gw.open_connection,
+        )
+        await client.connect()
+        await client.sync(include_groups=True)
+
+        events: list[tuple[Any, bool | None]] = []
+        client.on_nodes_change(lambda changes: events.extend((c.id, c.after.params.get("p")) for c in changes))
+
+        await client.set_node_props(1, {"p": False}, nt=2)
+        await client.set_node_props(200, {"p": False}, nt=4)
+        # Gateway RAM cache converged without emitting any gateway_post.prop push.
+        gw.fixture["nodes"][0]["params"]["p"] = False
+        gw.fixture["groups"][0]["params"]["p"] = False
+
+        await asyncio.sleep(0.09)
+        self.assertIs(client.node(1).params["p"], False)
+        self.assertIs(client.node(200).params["p"], False)
+        self.assertEqual(events, [(1, False), (200, False)])
+        self.assertIn("gateway_get.node", [req["method"] for req in gw.requests])
+        self.assertIn("gateway_get.group", [req["method"] for req in gw.requests])
+        await client.close()
+
+    async def test_confirmed_writes_skip_post_write_reconcile(self) -> None:
+        gw, client = _node_1_client_with_fixture({"p": False, "l": 10}, guard_margin=0.05, set_prop_batch_delay=0.0)
+        await client.connect()
+        await client.sync(include_groups=False)
+        gw.requests.clear()
+
+        await client.set_node_props(1, {"p": True, "l": 80})
+        gw.push_prop([{"id": 1, "params": {"p": True, "l": 80}}])
+        await asyncio.sleep(0.09)
+
+        self.assertEqual([req["method"] for req in gw.requests], ["gateway_set.prop"])
+        self.assertTrue(client.guard.is_empty(now=asyncio.get_running_loop().time()))
+        await client.close()
+
+    async def test_reconcile_properties_reconciles_nodes_and_groups_while_respecting_active_guard(self) -> None:
+        gw = FixtureGateway(
+            {
+                "nodes": [
+                    {"id": 1, "nt": 2, "type": 3, "o": True, "params": {"p": True, "l": 10}},
+                    {"id": 200, "nt": 4, "type": 3, "o": True, "params": {"p": True, "l": 40}},
+                ],
+                "groups": [{"id": 200, "nt": 4, "o": True, "params": {"p": True, "l": 40}}],
+                "rooms": [],
+            },
+            auto_prop_on_topology=False,
+        )
+        client = YeelightProClient(
+            "fake",
+            guard_margin=0.15,
+            reconcile_after_write=False,
+            set_prop_batch_delay=0.0,
+            open_connection=gw.open_connection,
+        )
+        await client.connect()
+        await client.sync(include_groups=True)
+
+        await client.set_node_props(1, {"l": 90})
+        gw.fixture["groups"][0]["params"]["p"] = False
+
+        await client.reconcile_properties(include_groups=True)
+        self.assertEqual(client.node(1).params["l"], 90)
+        self.assertIs(client.node(200).params["p"], False)
+
+        await asyncio.sleep(0.18)
+        await client.reconcile_properties(include_groups=True)
+        self.assertEqual(client.node(1).params["l"], 10)
         await client.close()
 
     async def test_delta_push_clears_brightness_without_holding_already_on_power(self) -> None:
@@ -348,8 +442,10 @@ class ClientBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
         await client.set_node_props(10, {"tp": 100})
         self.assertEqual(client.node(10).params["tp"], 100)
+        gw.push_prop([{"id": 10, "params": {"cp": 45}}])
+        await asyncio.sleep(0.01)
         await client.motor_adjust(10, MotorAction.PAUSE)
-        self.assertEqual(client.node(10).params["tp"], 0)
+        self.assertEqual(client.node(10).params["tp"], 45)
 
         await client.close()
 

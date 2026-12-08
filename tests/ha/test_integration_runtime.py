@@ -38,7 +38,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import EntityCategory
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.yeelight_pro.client import ClientState, PendingWrites
+from custom_components.yeelight_pro.client import ClientState, WriteGuard
 from custom_components.yeelight_pro.const import (
     CONF_IMPORT_ROOM_IDS,
     CONF_REVERSED_DREAM_CURTAIN_NODE_IDS,
@@ -70,7 +70,7 @@ class FakeGateway:
     def __init__(self, fixture: dict[str, Any]) -> None:
         self.fixture = fixture
         self.snapshot = GatewaySnapshot()
-        self.pending = PendingWrites()
+        self.guard = WriteGuard()
         self.state = ClientState.DISCONNECTED
         self.last_full_sync_at = None
         self.last_full_sync_source = None
@@ -84,6 +84,8 @@ class FakeGateway:
         self.max_concurrent_set_node_props = 0
         self._active_set_node_props = 0
         self.sync_kwargs: list[dict[str, Any]] = []
+        self.reconcile_kwargs: list[dict[str, Any]] = []
+        self._now_offset = 0.0
         self._event_listeners: list[Any] = []
         self._state_listeners: list[Any] = []
         self._topology_listeners: list[Any] = []
@@ -102,7 +104,7 @@ class FakeGateway:
 
     async def close(self) -> None:
         self.connected = False
-        self.pending.clear()
+        self.guard.clear()
         self.state = ClientState.CLOSED
         self._closed.set()
 
@@ -111,11 +113,25 @@ class FakeGateway:
 
     async def sync(self, **kwargs: Any) -> None:
         self.sync_kwargs.append(kwargs)
+        self.guard.clear()
         self.snapshot.apply_topology(self.fixture, replace_existing=True)
         self.last_full_sync_source = "poll"
         self.state = ClientState.READY
         self._notify_state(ClientState.READY)
         self._notify_topology()
+
+    async def reconcile_properties(self, **kwargs: Any) -> None:
+        self.reconcile_kwargs.append(kwargs)
+        now = asyncio.get_running_loop().time() + self._now_offset
+        before = self._nodes_by_key()
+        nodes_msg = self.guard.filter_message({"nodes": self.fixture.get("nodes", [])}, now=now)
+        changed = set(self.snapshot.apply_properties(nodes_msg))
+        combined: dict[str, Any] = {"method": "reconcile", "nodes": nodes_msg.get("nodes", [])}
+        if kwargs.get("include_groups", True) and self.fixture.get("groups"):
+            groups_msg = self.guard.filter_message({"groups": self.fixture.get("groups", [])}, now=now)
+            changed.update(self.snapshot.apply_groups(groups_msg))
+            combined["groups"] = groups_msg.get("groups", [])
+        self._emit_changes(before, changed, combined)
 
     async def set_node_props(
         self,
@@ -138,11 +154,13 @@ class FakeGateway:
                 self.next_set_node_props_error = None
                 raise error
             before = self._nodes_by_key()
-            affected = self.pending.record(
+            now = asyncio.get_running_loop().time() + self._now_offset
+            committed = self.guard.record(
                 {node_id: props},
                 self.snapshot.nodes,
-                expires_at=asyncio.get_running_loop().time() + 10.0,
+                until=now + 10.0,
             )
+            affected = self.snapshot.commit_params(committed)
             self._emit_changes(before, affected, {"method": "gateway_set.prop"})
             return {"result": "ok"}
         finally:
@@ -158,7 +176,19 @@ class FakeGateway:
         self.commands.append(NodeCommand(id=node_id, nt=nt, action=motor_adjust_action(action_type)))
         if str(action_type) == str(MotorAction.PAUSE):
             before = self._nodes_by_key()
-            affected = self.pending.clear_props(node_id, ("tp", "tra"))
+            self.guard.clear_props(node_id, ("tp", "tra"))
+            pause_updates: dict[str, Any] = {}
+            current = self.snapshot.node(node_id)
+            if current is not None:
+                if "cp" in current.params and "tp" in current.params and current.params["tp"] != current.params["cp"]:
+                    pause_updates["tp"] = current.params["cp"]
+                if (
+                    "cra" in current.params
+                    and "tra" in current.params
+                    and current.params["tra"] != current.params["cra"]
+                ):
+                    pause_updates["tra"] = current.params["cra"]
+            affected = self.snapshot.commit_params({node_id: pause_updates}) if pause_updates else set()
             self._emit_changes(before, affected, {"method": "gateway_set.prop"})
         return {"result": "ok"}
 
@@ -174,11 +204,10 @@ class FakeGateway:
         return {"result": "ok"}
 
     def node(self, node_id: str | int) -> Node | None:
-        raw = self.snapshot.node(node_id)
-        return None if raw is None else self.pending.apply(raw)
+        return self.snapshot.node(node_id)
 
     def nodes(self) -> list[Node]:
-        return [self.pending.apply(raw) for raw in self.snapshot.nodes.values()]
+        return list(self.snapshot.nodes.values())
 
     def rooms(self) -> tuple[Any, ...]:
         return tuple(self.snapshot.rooms.values())
@@ -196,7 +225,7 @@ class FakeGateway:
             "last_full_sync_at": self.last_full_sync_at,
             "last_full_sync_source": self.last_full_sync_source,
             "last_disconnect_error": None,
-            "pending_writes": self.pending.diagnostics(now=asyncio.get_running_loop().time()),
+            "write_guard": self.guard.diagnostics(now=asyncio.get_running_loop().time() + self._now_offset),
             "snapshot": {
                 "nodes": len(self.snapshot.nodes),
                 "rooms": len(self.snapshot.rooms),
@@ -223,15 +252,15 @@ class FakeGateway:
 
     def update_node_params(self, node_id: str | int, params: dict[str, Any]) -> None:
         msg = {"method": "gateway_post.prop", "nodes": [{"id": node_id, "nt": 2, "params": params}]}
+        now = asyncio.get_running_loop().time() + self._now_offset
         before = self._nodes_by_key()
-        changed = set(self.snapshot.apply_properties(msg))
-        changed.update(self.pending.confirm(msg))
-        self._emit_changes(before, changed, msg)
+        effective = self.guard.filter_message(msg, now=now)
+        changed = set(self.snapshot.apply_properties(effective))
+        self._emit_changes(before, changed, effective)
 
-    def expire_pending_writes(self) -> None:
-        before = self._nodes_by_key()
-        affected = self.pending.expire(now=asyncio.get_running_loop().time() + 3600)
-        self._emit_changes(before, affected, {"method": "pending.expired"})
+    def expire_write_guards(self) -> None:
+        self._now_offset += 3600.0
+        self.guard.prune(now=asyncio.get_running_loop().time() + self._now_offset)
 
     def replace_topology(self, fixture: dict[str, Any]) -> None:
         self.fixture = fixture
@@ -244,7 +273,7 @@ class FakeGateway:
         self._notify_topology()
 
     def _nodes_by_key(self) -> dict[str, Node]:
-        return {str(n.id): self.pending.apply(n) for n in self.snapshot.nodes.values()}
+        return {str(n.id): n for n in self.snapshot.nodes.values()}
 
     def _emit_changes(self, before_map: dict[str, Node], ids: set[Any], message: dict[str, Any]) -> None:
         changes: list[PropertyChange] = []
@@ -327,7 +356,7 @@ async def test_relay_switch_service_projects_acknowledged_target_until_gateway_p
         await hass.async_block_till_done()
 
 
-async def test_pending_write_for_current_value_does_not_republish_ha_state(
+async def test_write_for_current_value_does_not_republish_ha_state(
     hass: HomeAssistant,
     topology_fixture: dict[str, Any],
 ) -> None:
@@ -358,7 +387,7 @@ async def test_pending_write_for_current_value_does_not_republish_ha_state(
         await hass.async_block_till_done()
 
 
-async def test_relay_switch_conflicting_gateway_push_resolves_at_write_deadline(
+async def test_relay_switch_conflicting_gateway_push_resolves_via_reconcile_after_guard(
     hass: HomeAssistant,
     topology_fixture: dict[str, Any],
 ) -> None:
@@ -382,7 +411,12 @@ async def test_relay_switch_conflicting_gateway_push_resolves_at_write_deadline(
 
         assert hass.states.get(switch_entity_id).state == STATE_OFF
 
-        gateway.expire_pending_writes()
+        # Expiring the guard alone does not revert state; subsequent reconcile adopts gateway cache.
+        gateway.expire_write_guards()
+        await hass.async_block_till_done()
+        assert hass.states.get(switch_entity_id).state == STATE_OFF
+
+        await gateway.reconcile_properties(include_groups=True)
         await hass.async_block_till_done()
 
         assert hass.states.get(switch_entity_id).state == STATE_ON
@@ -1219,7 +1253,7 @@ async def test_light_service_projects_acknowledged_target_through_intermediate_p
         target_props = dict(gateway.commands[-1].to_payload()["set"])
         assert target_props == {"l": 50, "ct": 3000}
 
-        # Intermediate stale push keeps projected l/ct; unprojected p=False takes effect immediately.
+        # Intermediate stale push keeps guarded l/ct; unguarded p=False takes effect immediately.
         gateway.update_node_params("light-1", {"p": True, "l": 80, "ct": 4000})
         await hass.async_block_till_done()
 
@@ -1228,7 +1262,7 @@ async def test_light_service_projects_acknowledged_target_through_intermediate_p
         assert state.attributes["brightness"] == 128
         assert state.attributes["color_temp_kelvin"] == 3000
 
-        # Confirming target push clears the overlay so a subsequent external push updates HA immediately.
+        # Confirming target push clears the write guard so a subsequent external push updates HA immediately.
         gateway.update_node_params("light-1", target_props)
         await hass.async_block_till_done()
         gateway.update_node_params("light-1", {"l": 90})
@@ -1239,7 +1273,7 @@ async def test_light_service_projects_acknowledged_target_through_intermediate_p
         await hass.async_block_till_done()
 
 
-async def test_light_service_failed_write_does_not_create_pending_state(
+async def test_light_service_failed_write_does_not_commit_write_guard(
     hass: HomeAssistant,
     topology_fixture: dict[str, Any],
 ) -> None:
@@ -1268,7 +1302,7 @@ async def test_light_service_failed_write_does_not_create_pending_state(
         await hass.async_block_till_done()
 
 
-async def test_light_write_deadline_keeps_entity_available_and_releases_raw(
+async def test_light_write_guard_never_reverts_without_push_and_reconciles_from_gateway(
     hass: HomeAssistant,
     topology_fixture: dict[str, Any],
 ) -> None:
@@ -1288,10 +1322,18 @@ async def test_light_write_deadline_keeps_entity_available_and_releases_raw(
 
         assert hass.states.get(light_entity_id).state == STATE_OFF
 
-        gateway.expire_pending_writes()
+        # Guard expiry without a push does not bounce back to pre-write snapshot.
+        gateway.expire_write_guards()
         await hass.async_block_till_done()
+        assert hass.states.get(light_entity_id).state == STATE_OFF
 
-        assert hass.states.get(light_entity_id).state == STATE_ON
+        # If gateway RAM cache converged without pushing, reconcile keeps it OFF.
+        for node in gateway.fixture["nodes"]:
+            if node["id"] == "light-1":
+                node["params"]["p"] = False
+        await gateway.reconcile_properties(include_groups=True)
+        await hass.async_block_till_done()
+        assert hass.states.get(light_entity_id).state == STATE_OFF
     finally:
         await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
@@ -1331,7 +1373,7 @@ async def test_light_opposite_service_uses_latest_acknowledged_target(
         await hass.async_block_till_done()
         assert hass.states.get(light_entity_id).state == STATE_ON
 
-        # Confirming p=True clears the overlay so a subsequent external p=False takes effect.
+        # Confirming p=True clears the write guard so a subsequent external p=False takes effect.
         gateway.update_node_params("light-1", {"p": True})
         await hass.async_block_till_done()
         assert hass.states.get(light_entity_id).state == STATE_ON
@@ -1344,7 +1386,7 @@ async def test_light_opposite_service_uses_latest_acknowledged_target(
         await hass.async_block_till_done()
 
 
-async def test_light_flash_command_does_not_create_pending_state(
+async def test_light_flash_command_does_not_create_write_guard(
     hass: HomeAssistant,
     topology_fixture: dict[str, Any],
 ) -> None:
@@ -2078,6 +2120,34 @@ async def test_air_conditioner_offline_when_aco_is_false(
         gateway.update_node_params("air-1", {"1-aco": True})
         await hass.async_block_till_done()
         assert hass.states.get(ac_entity_id).state == HVACMode.OFF
+    finally:
+        await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+
+
+async def test_coordinator_periodic_refresh_uses_lightweight_reconcile_when_ready(
+    hass: HomeAssistant,
+    topology_fixture: dict[str, Any],
+) -> None:
+    gateway = FakeGateway(topology_fixture)
+    entry = await _setup_entry(hass, gateway)
+
+    try:
+        coordinator = entry.runtime_data
+        light_entity_id = _entity_id_for_unique_id(hass, entry.entry_id, "_light-1_light")
+        assert hass.states.get(light_entity_id).state == STATE_ON
+        initial_sync_count = len(gateway.sync_kwargs)
+
+        for node in gateway.fixture["nodes"]:
+            if node["id"] == "light-1":
+                node["params"]["p"] = False
+
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+
+        assert len(gateway.sync_kwargs) == initial_sync_count
+        assert gateway.reconcile_kwargs == [{"include_groups": True}]
+        assert hass.states.get(light_entity_id).state == STATE_OFF
     finally:
         await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()

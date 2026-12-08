@@ -4,8 +4,13 @@ Connection lifecycle has four states: DISCONNECTED, SYNCING, READY, and terminal
 CLOSED. Initial sync requests gateway_get.topology, waits up to full_prop_timeout
 for the gateway's automatic full gateway_post.prop push, and falls back to
 polling both gateway_get.node(0) and gateway_get.group(0) because node(0) omits
-nt=4 mesh groups. Connection loss clears queued writes and pending post-ACK
-targets cleanly before reconnect.
+nt=4 mesh groups.
+
+Writes commit directly to the snapshot on gateway ACK and register a time-bounded
+WriteGuard to suppress stale echoes and mid-ramp intermediates without ever
+rolling back on timeout. Unconfirmed writes trigger one debounced lightweight
+reconcile_properties() once the guard window expires, complementing periodic
+reconciliation.
 """
 
 from __future__ import annotations
@@ -41,7 +46,7 @@ from ..protocol import (
     parse_events,
 )
 from .batcher import WriteBatcher, batch_settle_delay
-from .pending import DEFAULT_SETTLE_MARGIN, PendingWrites
+from .guard import DEFAULT_GUARD_MARGIN, WriteGuard
 from .transport import GatewayTransport, OpenConnectionFn
 
 JSONDict = dict[str, Any]
@@ -72,7 +77,8 @@ class YeelightProClient:
         reconnect_delay: float = 2.0,
         set_prop_batch_delay: float = 0.01,
         light_batch_delay_step_ms: int = DEFAULT_LIGHT_BATCH_DELAY_STEP_MS,
-        settle_margin: float = DEFAULT_SETTLE_MARGIN,
+        guard_margin: float = DEFAULT_GUARD_MARGIN,
+        reconcile_after_write: bool = True,
         full_prop_timeout: float = 5.0,
         open_connection: OpenConnectionFn | None = None,
         transport: GatewayTransport | None = None,
@@ -80,7 +86,8 @@ class YeelightProClient:
         self.host = host
         self.port = port
         self.reconnect_delay = max(0.0, reconnect_delay)
-        self.settle_margin = max(0.0, settle_margin)
+        self.guard_margin = max(0.0, guard_margin)
+        self.reconcile_after_write = reconcile_after_write
         self.full_prop_timeout = max(0.0, full_prop_timeout)
 
         self.transport = transport or GatewayTransport(
@@ -92,7 +99,7 @@ class YeelightProClient:
         self.transport.set_callbacks(on_push=self._handle_push, on_disconnect=self._handle_disconnect)
 
         self.snapshot = GatewaySnapshot()
-        self.pending = PendingWrites()
+        self.guard = WriteGuard()
         self.batcher = WriteBatcher(
             self._send_set_prop_batch,
             self._on_batch_ack,
@@ -105,11 +112,13 @@ class YeelightProClient:
         self.last_full_sync_source: Literal["push", "poll"] | None = None
 
         self._sync_lock = asyncio.Lock()
+        self._reconcile_lock = asyncio.Lock()
         self._active_sync_task: asyncio.Task[None] | None = None
         self._full_prop_event = asyncio.Event()
         self._sync_buffered_prop_push: Mapping[str, Any] | None = None
         self._closed_event = asyncio.Event()
-        self._expiry_timer: asyncio.TimerHandle | None = None
+        self._reconcile_timer: asyncio.TimerHandle | None = None
+        self._reconcile_task: asyncio.Task[None] | None = None
 
         self._state_listeners: list[StateCallback] = []
         self._topology_listeners: list[TopologyCallback] = []
@@ -187,6 +196,7 @@ class YeelightProClient:
         include_rooms: bool,
         include_scenes: bool,
     ) -> None:
+        self._clear_guards()
         self._set_state(ClientState.SYNCING)
         self._full_prop_event.clear()
         self._sync_buffered_prop_push = None
@@ -233,13 +243,52 @@ class YeelightProClient:
             self._sync_buffered_prop_push = None
             await self.transport.disconnect(exc, notify=False)
             if self.state != ClientState.CLOSED:
-                self._clear_pending()
+                self._clear_guards()
                 self._set_state(ClientState.DISCONNECTED, exc)
             raise
 
         self.last_full_sync_at = datetime.now(UTC)
         self._set_state(ClientState.READY)
         self._emit_topology()
+
+    async def reconcile_properties(self, *, include_groups: bool = True) -> None:
+        """Reconcile node and mesh-group properties from the gateway RAM cache."""
+        if self.state == ClientState.CLOSED:
+            raise ConnectionClosed("gateway client is closed")
+        if self.state != ClientState.READY or not self.is_connected:
+            return
+        async with self._reconcile_lock:
+            if self.state != ClientState.READY or not self.is_connected:
+                return
+            need_groups = include_groups or any(n.nt == NodeType.MESH_GROUP for n in self.snapshot.nodes.values())
+            groups_msg: Mapping[str, Any] | None = None
+            if need_groups:
+                nodes_msg, groups_msg = await asyncio.gather(
+                    self.transport.request(GatewayMethod.GET_NODE, _id_payload(0)),
+                    self.transport.request(GatewayMethod.GET_GROUP, _id_payload(0)),
+                )
+            else:
+                nodes_msg = await self.transport.request(GatewayMethod.GET_NODE, _id_payload(0))
+
+            if self.state != ClientState.READY:
+                return
+
+            now = asyncio.get_running_loop().time()
+            filtered_nodes = self.guard.filter_message(nodes_msg, now=now)
+            filtered_groups = self.guard.filter_message(groups_msg, now=now) if groups_msg is not None else None
+
+            before = self._nodes_by_key()
+            changed = set(self.snapshot.apply_properties(filtered_nodes))
+            combined_message: dict[str, Any] = {
+                "method": "reconcile",
+                "nodes": filtered_nodes.get("nodes", []),
+            }
+            if filtered_groups is not None:
+                changed.update(self.snapshot.apply_groups(filtered_groups))
+                combined_message["groups"] = filtered_groups.get("groups", [])
+
+            self._schedule_post_write_reconcile()
+            self._emit_node_changes(before, changed, combined_message)
 
     async def run_forever(
         self,
@@ -275,7 +324,7 @@ class YeelightProClient:
     async def close(self) -> None:
         if self.state == ClientState.CLOSED:
             return
-        self._cancel_expiry_timer()
+        self._cancel_reconcile()
         self._closed_event.set()
         self._set_state(ClientState.CLOSED)
 
@@ -286,7 +335,7 @@ class YeelightProClient:
             self._active_sync_task = None
 
         self.batcher.fail_all(ConnectionClosed("gateway client is closed"), close=True)
-        self.pending.clear()
+        self.guard.clear()
         await self.transport.close()
 
     async def wait_closed(self) -> None:
@@ -323,10 +372,12 @@ class YeelightProClient:
         raw_node = self.snapshot.node(node_id)
         if raw_node is not None and raw_node.nt == NodeType.MESH_GROUP:
             response = await self.request(GatewayMethod.GET_GROUP, _id_payload(node_id))
-            self._apply_update(lambda: self.snapshot.apply_groups(response), response)
+            self.guard.clear_node(node_id)
+            self._apply_update(lambda msg: self.snapshot.apply_groups(msg), response, filter_guard=False)
             return response
         response = await self.request(GatewayMethod.GET_NODE, _id_payload(node_id))
-        self._apply_update(lambda: self.snapshot.apply_properties(response), response)
+        self.guard.clear_node(node_id)
+        self._apply_update(lambda msg: self.snapshot.apply_properties(msg), response, filter_guard=False)
         return response
 
     async def send_commands(self, commands: Sequence[NodeCommand]) -> JSONDict:
@@ -378,11 +429,10 @@ class YeelightProClient:
         return await self.request(GatewayMethod.SET_EVENT, {"nodes": payload})
 
     def node(self, node_id: NodeId) -> Node | None:
-        raw = self.snapshot.node(node_id)
-        return None if raw is None else self.pending.apply(raw)
+        return self.snapshot.node(node_id)
 
     def nodes(self) -> list[Node]:
-        return [self.pending.apply(raw) for raw in self.snapshot.nodes.values()]
+        return list(self.snapshot.nodes.values())
 
     def rooms(self) -> tuple[Mapping[str, Any], ...]:
         return tuple(self.snapshot.rooms.values())
@@ -405,8 +455,8 @@ class YeelightProClient:
                 if (err := self.last_disconnect_error) is not None
                 else None
             ),
-            "pending_writes": {
-                **self.pending.diagnostics(now=now),
+            "write_guard": {
+                **self.guard.diagnostics(now=now),
                 "queued_writes": self.batcher.queued_count,
             },
             "snapshot": {
@@ -425,7 +475,7 @@ class YeelightProClient:
 
     def _on_batch_ack(self, payload: list[dict[str, Any]], _response: Mapping[str, Any]) -> None:
         now = asyncio.get_running_loop().time()
-        expires_at = now + batch_settle_delay(payload) + self.settle_margin
+        until = now + batch_settle_delay(payload) + self.guard_margin
         targets_by_node: dict[NodeId, dict[str, Any]] = {}
         paused_nodes: list[NodeId] = []
 
@@ -442,16 +492,30 @@ class YeelightProClient:
         before = self._nodes_by_key()
         affected: set[NodeId] = set()
         if targets_by_node:
-            affected.update(self.pending.record(targets_by_node, self.snapshot.nodes, expires_at=expires_at))
+            committed = self.guard.record(targets_by_node, self.snapshot.nodes, until=until)
+            affected.update(self.snapshot.commit_params(committed))
         for node_id in paused_nodes:
-            affected.update(self.pending.clear_props(node_id, ("tp", "tra")))
-        self._schedule_pending_expiry()
+            self.guard.clear_props(node_id, ("tp", "tra"))
+            pause_updates: dict[str, Any] = {}
+            current = self.snapshot.node(node_id)
+            if current is not None:
+                if "cp" in current.params and "tp" in current.params and current.params["tp"] != current.params["cp"]:
+                    pause_updates["tp"] = current.params["cp"]
+                if (
+                    "cra" in current.params
+                    and "tra" in current.params
+                    and current.params["tra"] != current.params["cra"]
+                ):
+                    pause_updates["tra"] = current.params["cra"]
+            if pause_updates:
+                affected.update(self.snapshot.commit_params({node_id: pause_updates}))
+        self._schedule_post_write_reconcile()
         self._emit_node_changes(before, affected, {"method": GatewayMethod.SET_PROP})
 
     def _handle_push(self, message: Mapping[str, Any]) -> None:
         method = message.get("method")
         if method == GatewayMethod.POST_PROP:
-            self._apply_update(lambda: self.snapshot.apply_properties(message), message)
+            self._apply_update(lambda msg: self.snapshot.apply_properties(msg), message, filter_guard=True)
             if self.state == ClientState.SYNCING:
                 self._sync_buffered_prop_push = message
                 if self.snapshot.is_full_prop_push(message):
@@ -466,47 +530,74 @@ class YeelightProClient:
             for listener in list(self._event_listeners):
                 listener(event)
 
-    def _apply_update(self, apply_fn: Callable[[], set[NodeId]], message: Mapping[str, Any]) -> None:
+    def _apply_update(
+        self,
+        apply_fn: Callable[[Mapping[str, Any]], set[NodeId]],
+        message: Mapping[str, Any],
+        *,
+        filter_guard: bool,
+    ) -> None:
         before = self._nodes_by_key()
-        changed = set(apply_fn())
-        changed.update(self.pending.confirm(message))
-        self._schedule_pending_expiry()
+        effective = (
+            self.guard.filter_message(message, now=asyncio.get_running_loop().time()) if filter_guard else message
+        )
+        changed = set(apply_fn(effective))
+        self._schedule_post_write_reconcile()
         if self.state == ClientState.READY:
-            self._emit_node_changes(before, changed, message)
+            self._emit_node_changes(before, changed, effective)
 
     def _handle_disconnect(self, error: BaseException | None) -> None:
         if self.state == ClientState.CLOSED:
             return
-        self._cancel_expiry_timer()
+        self._clear_guards()
         self.batcher.fail_all(error or ConnectionClosed("gateway connection closed"))
-        self._clear_pending()
         self._set_state(ClientState.DISCONNECTED, error)
 
-    def _clear_pending(self) -> None:
-        self.pending.clear()
-        self._cancel_expiry_timer()
+    def _clear_guards(self) -> None:
+        self.guard.clear()
+        self._cancel_reconcile()
 
-    def _schedule_pending_expiry(self) -> None:
-        self._cancel_expiry_timer()
-        deadline = self.pending.next_deadline()
+    def _cancel_reconcile(self) -> None:
+        if self._reconcile_timer is not None:
+            self._reconcile_timer.cancel()
+            self._reconcile_timer = None
+        if self._reconcile_task is not None and not self._reconcile_task.done():
+            self._reconcile_task.cancel()
+        self._reconcile_task = None
+
+    def _schedule_post_write_reconcile(self) -> None:
+        if self._reconcile_timer is not None:
+            self._reconcile_timer.cancel()
+            self._reconcile_timer = None
+        if not self.reconcile_after_write or self.state != ClientState.READY:
+            return
+        now = asyncio.get_running_loop().time()
+        deadline = self.guard.latest_deadline(now=now)
         if deadline is None:
             return
-        loop = asyncio.get_running_loop()
-        delay = max(0.0, deadline - loop.time())
-        self._expiry_timer = loop.call_later(delay, self._on_pending_expired)
+        delay = max(0.0, deadline - now)
+        self._reconcile_timer = asyncio.get_running_loop().call_later(delay, self._start_post_write_reconcile)
 
-    def _cancel_expiry_timer(self) -> None:
-        if self._expiry_timer is not None:
-            self._expiry_timer.cancel()
-            self._expiry_timer = None
+    def _start_post_write_reconcile(self) -> None:
+        self._reconcile_timer = None
+        if not self.reconcile_after_write or self.state != ClientState.READY or not self.is_connected:
+            return
+        if self._reconcile_task is not None and not self._reconcile_task.done():
+            return
+        self._reconcile_task = asyncio.create_task(
+            self._run_post_write_reconcile(),
+            name=f"yeelight-pro-reconcile-{self.host}:{self.port}",
+        )
 
-    def _on_pending_expired(self) -> None:
-        self._expiry_timer = None
-        before = self._nodes_by_key()
-        affected = self.pending.expire(now=asyncio.get_running_loop().time())
-        self._schedule_pending_expiry()
-        if self.state == ClientState.READY:
-            self._emit_node_changes(before, affected, {"method": "pending.expired"})
+    async def _run_post_write_reconcile(self) -> None:
+        try:
+            await self.reconcile_properties(include_groups=True)
+        except asyncio.CancelledError:
+            raise
+        except (OSError, TimeoutError, YeelightProError) as exc:
+            _LOGGER.debug("Yeelight Pro post-write reconcile failed: %r", exc)
+        finally:
+            self._reconcile_task = None
 
     def _set_state(self, new_state: ClientState, error: BaseException | None = None) -> None:
         if self.state == new_state and error is None:
@@ -570,7 +661,7 @@ class YeelightProClient:
             raise
 
     def _nodes_by_key(self) -> dict[str, Node]:
-        return {str(node.id): self.pending.apply(node) for node in self.snapshot.nodes.values()}
+        return {str(node.id): node for node in self.snapshot.nodes.values()}
 
 
 def _register_listener(listeners: list[Any], callback: Any) -> Callable[[], None]:

@@ -20,9 +20,9 @@ from .const import (
     CONF_LIGHT_BATCH_DELAY_STEP_MS,
     CONF_REVERSED_DREAM_CURTAIN_NODE_IDS,
     CONF_SWITCH_MODES,
-    DEFAULT_HEARTBEAT_WATCHDOG_INTERVAL,
     DEFAULT_LIGHT_BATCH_DELAY_STEP_MS,
     DEFAULT_LIGHT_TRANSITION,
+    DEFAULT_RECONCILE_INTERVAL,
     DEFAULT_RECONNECT_DELAY,
     DEFAULT_REQUEST_TIMEOUT,
     DOMAIN,
@@ -103,7 +103,7 @@ class YeelightProCoordinator(DataUpdateCoordinator[dict[str, Node]]):
             _LOGGER,
             config_entry=entry,
             name=f"{DOMAIN}-{self.gateway_id}",
-            update_interval=DEFAULT_HEARTBEAT_WATCHDOG_INTERVAL,
+            update_interval=DEFAULT_RECONCILE_INTERVAL,
         )
 
     async def async_setup(self) -> None:
@@ -148,12 +148,15 @@ class YeelightProCoordinator(DataUpdateCoordinator[dict[str, Node]]):
 
     async def _async_update_data(self) -> dict[str, Node]:
         try:
-            if not self.client.is_connected:
-                await self.client.connect()
-            await self.client.sync(
-                include_groups=True,
-                include_rooms=bool(self.import_room_ids),
-            )
+            if not self.client.is_connected or self.client.state != ClientState.READY:
+                if not self.client.is_connected:
+                    await self.client.connect()
+                await self.client.sync(
+                    include_groups=True,
+                    include_rooms=bool(self.import_room_ids),
+                )
+            else:
+                await self.client.reconcile_properties(include_groups=True)
         except (OSError, TimeoutError, YeelightProError) as exc:
             self._mark_gateway_unavailable("refresh failed", exc)
             raise UpdateFailed(_format_gateway_error(self.host, self.port, "refresh failed", exc)) from exc

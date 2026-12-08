@@ -2,14 +2,14 @@
 
 from .batcher import WriteBatcher
 from .client import ClientState, YeelightProClient
-from .pending import DEFAULT_SETTLE_MARGIN, PendingWrites
+from .guard import DEFAULT_GUARD_MARGIN, WriteGuard
 from .transport import GatewayTransport
 
 __all__ = [
     "ClientState",
-    "DEFAULT_SETTLE_MARGIN",
+    "DEFAULT_GUARD_MARGIN",
     "GatewayTransport",
-    "PendingWrites",
     "WriteBatcher",
+    "WriteGuard",
     "YeelightProClient",
 ]
