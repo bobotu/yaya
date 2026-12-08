@@ -47,7 +47,8 @@ plus a Home Assistant integration under `custom_components/yeelight_pro/`:
   topology-triggered full property sync and concurrent `gateway_get.node` plus
   `gateway_get.group` fallback polling.
 - `WriteBatcher` (10 ms FIFO batching with configurable per-light delay steps)
-  and `PendingWrites` (4 s post-ACK target window until matching pushes arrive).
+  and `WriteGuard` (optimistic post-ACK commit + 6 s echo suppression, paired
+  with debounced post-write and 60 s periodic `reconcile_properties()`).
 - Native curtain motion from `cp` and `tp`, plus lights, relay switches, panels,
   knobs, sensors, air conditioners, and bath heaters.
 - Home Assistant platforms for light, cover, switch, climate, fan, number,
@@ -145,10 +146,15 @@ action.
   when topology does not expose `ch_num` or `cids`. In that case the HA device
   trigger list intentionally exposes key/idx `1..6` so real events are not
   hidden from the automation UI.
-- After the gateway acknowledges `gateway_set.prop`, `PendingWrites` keeps the
-  acknowledged property values visible for up to 4 seconds past any command
-  `delay` or `duration`. Each key clears as soon as a matching delta push arrives
-  or the window expires, with no pre-ACK hold and no background `get_node` polling.
+- After the gateway acknowledges `gateway_set.prop`, the client commits target
+  properties directly to the snapshot and holds a per-property `WriteGuard` for
+  6 seconds past any command `delay` or `duration`. Matching delta pushes clear
+  their guard early while stale echoes and mid-ramp intermediates are ignored;
+  guard expiry never rolls back state. Instead, if any written property remains
+  unconfirmed at the end of the guard window, one debounced lightweight
+  `reconcile_properties()` (`gateway_get.node(0)` plus `gateway_get.group(0)`)
+  aligns with the gateway's RAM cache, alongside 60-second periodic
+  reconciliation.
 - Closely timed light writes share one gateway request. A configurable per-node
   delay, 75 ms by default, compensates for sequential mesh dispatch so larger
   multi-light operations begin more nearly together. Set it to 0 to disable
